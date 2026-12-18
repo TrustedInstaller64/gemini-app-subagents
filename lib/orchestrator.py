@@ -898,13 +898,15 @@ class SubagentOrchestrator:
                     if verdict["decision"] == "allow":
                         with self._ui_dispatch_lock(apply_jitter=False):
                             try:
-                                self.backend.poll_task_slot(
+                                approve_res = self.backend.poll_task_slot(
                                     conv_id=conv_id,
                                     approve_verified_card=True,
                                     expected_card_sha256=card_sha,
                                 )
                             except TypeError:
-                                self.backend.poll_task_slot(conv_id=conv_id, approve_verified_card=True)
+                                approve_res = self.backend.poll_task_slot(conv_id=conv_id, approve_verified_card=True)
+                        if isinstance(approve_res, dict):
+                            safety_events[-1]["approved_tool"] = approve_res.get("approved_tool")
                     else:
                         blocked_by_safety = verdict
                         record["status"] = "needs_human_review"

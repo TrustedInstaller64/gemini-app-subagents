@@ -350,7 +350,8 @@ def _extract_candidate_paths(
         elif ".." in item.split("/"):
             _add(os.path.join(base, item))
 
-    # 3. 逐空白 token 提取绝对路径、~/ 路径以及含 .. 的完整相对穿越路径（含 ./../、subdir/../../ 等）
+        # 3. 逐空白 token 提取绝对路径、~/ 路径、含 .. 的相对穿越路径及工作区内指向外部的真实软链路径
+    base_exists = bool(workspace_root and os.path.isdir(base))
     for raw_tok in re.split(r'[\s,;"\'`<>|;&]+', residual):
         tok = raw_tok.strip("()[]{}<>\"'`,;")
         if not tok or len(tok) <= 1:
@@ -371,6 +372,10 @@ def _extract_candidate_paths(
             _add(tok)
         elif ".." in tok.split("/"):
             _add(os.path.join(base, tok))
+        elif base_exists and not tok.startswith("-"):
+            rel_candidate = os.path.join(base, tok)
+            if os.path.islink(rel_candidate) or os.path.lexists(rel_candidate):
+                _add(_normalize_path(rel_candidate))
 
     return resolved
 
@@ -497,19 +502,24 @@ def audit_confirmation_card(
             "matched_rule": "auto_approve_disabled",
         }
 
-    # 6. 工作区路径白名单边界核验（所有提取出的绝对路径均须落在授权根内）
+    # 6. 工作区路径白名单边界核验（严格仅放行授权工作区与显式 allowed_roots，不再默认放行全局公共 /tmp）
     roots: List[str] = []
     if workspace_root:
         roots.append(workspace_root)
     if allowed_roots:
         roots.extend(allowed_roots)
-    roots.append("/tmp")
-    roots.append("/private/tmp")
 
     if workspace_root:
         for norm_p in extracted_paths:
             if norm_p in SAFE_INTERPRETERS:
                 continue
+            if norm_p.startswith("~"):
+                return {
+                    "decision": "needs_human",
+                    "risk_level": "medium",
+                    "reason": f"无法确认用户主目录路径 {norm_p} 归属工作区，转人工审核",
+                    "matched_rule": "outside_workspace",
+                }
             if norm_p.startswith("/"):
                 if not any(_path_is_under(norm_p, r) for r in roots):
                     return {

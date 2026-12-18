@@ -712,16 +712,20 @@ let axApp = AXUIElementCreateApplication(app.processIdentifier)
 
 if cmd == "ensure-worker-window" {
     let forceNew = hasFlag("--new")
+    let uiLockFd = acquireUiDispatchLock()
     let res = ensureDedicatedWorkerWindow(axApp, forceNewWindow: forceNew)
-    guard let win = res.window else {
+    let winCount = getStandardWindows(axApp).count
+    let winTitle = res.window.map { axString($0, kAXTitleAttribute) }
+    releaseUiDispatchLock(uiLockFd)
+    guard res.window != nil else {
         emitAndExit(HelperOutput(ok: false, code: 12, error: res.error ?? "创建后台工作窗口失败"))
     }
     emitAndExit(HelperOutput(
         ok: true,
         code: 0,
         message: res.created ? "已后台创建独立 Worker 窗口（父窗口受保护）" : "已复用现有后台 Worker 窗口",
-        window_count: getStandardWindows(axApp).count,
-        worker_window_title: axString(win, kAXTitleAttribute)
+        window_count: winCount,
+        worker_window_title: winTitle
     ))
 }
 
@@ -895,16 +899,22 @@ if cmd == "dispatch-task-slot" {
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
 
+    let uiLockFd = acquireUiDispatchLock()
+    func unlockAndEmit(_ out: HelperOutput) -> Never {
+        releaseUiDispatchLock(uiLockFd)
+        emitAndExit(out)
+    }
+
     let winRes = ensureDedicatedWorkerWindow(axApp, forceNewWindow: false)
     guard let win = winRes.window else {
-        emitAndExit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位后台任务工作窗口"))
+        unlockAndEmit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位后台任务工作窗口"))
     }
     guard ensureSidebarOpen(win), let slot = findSidebarConv(win, convId: convId) else {
-        emitAndExit(HelperOutput(ok: false, code: 13, error: "侧边栏未找到预建任务槽位: \(convId)", conv_id: convId, conv_found: false))
+        unlockAndEmit(HelperOutput(ok: false, code: 13, error: "侧边栏未找到预建任务槽位: \(convId)", conv_id: convId, conv_found: false))
     }
     let st = sidebarFlags(slot.desc)
     if st.inProgress || st.needsAttention {
-        emitAndExit(HelperOutput(ok: false, code: 13, error: "任务槽位 \(convId) 正处于忙碌或待确认态", conv_id: convId, in_progress: st.inProgress, needs_attention: st.needsAttention))
+        unlockAndEmit(HelperOutput(ok: false, code: 13, error: "任务槽位 \(convId) 正处于忙碌或待确认态", conv_id: convId, in_progress: st.inProgress, needs_attention: st.needsAttention))
     }
 
     _ = axPress(slot.el)
@@ -912,7 +922,7 @@ if cmd == "dispatch-task-slot" {
     usleep(150_000)
 
     if findStopButton(win) != nil {
-        emitAndExit(HelperOutput(ok: false, code: 13, error: "任务槽位正文仍有运行中 stop_button", conv_id: convId, in_progress: true))
+        unlockAndEmit(HelperOutput(ok: false, code: 13, error: "任务槽位正文仍有运行中 stop_button", conv_id: convId, in_progress: true))
     }
 
     var preTexts: [String] = []
@@ -923,7 +933,7 @@ if cmd == "dispatch-task-slot" {
     let sendRes = writeAndSendPrompt(win, prompt: prompt)
     if !sendRes.ok {
         restoreModelIfChanged(axApp, win, originalModel: modelSel.startModel)
-        emitAndExit(HelperOutput(
+        unlockAndEmit(HelperOutput(
             ok: false,
             code: 14,
             error: sendRes.error,
@@ -933,7 +943,7 @@ if cmd == "dispatch-task-slot" {
         ))
     }
 
-    emitAndExit(HelperOutput(
+    unlockAndEmit(HelperOutput(
         ok: true,
         code: 0,
         message: "已后台零弹窗派发至任务槽位",
@@ -951,12 +961,18 @@ if cmd == "poll-task-slot" {
     }
     let approveVerified = hasFlag("--approve-verified-card")
     let expectedCardSha = argValue("--expected-card-sha256")
+    let uiLockFd = acquireUiDispatchLock()
+    func unlockAndEmit(_ out: HelperOutput) -> Never {
+        releaseUiDispatchLock(uiLockFd)
+        emitAndExit(out)
+    }
+
     let winRes = ensureDedicatedWorkerWindow(axApp, forceNewWindow: false)
     guard let win = winRes.window else {
-        emitAndExit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位后台工作窗口"))
+        unlockAndEmit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位后台工作窗口"))
     }
     guard ensureSidebarOpen(win), let slot = findSidebarConv(win, convId: convId) else {
-        emitAndExit(HelperOutput(ok: true, code: 0, conv_id: convId, conv_found: false, in_progress: false, needs_attention: false))
+        unlockAndEmit(HelperOutput(ok: true, code: 0, conv_id: convId, conv_found: false, in_progress: false, needs_attention: false))
     }
 
     let flags = sidebarFlags(slot.desc)
@@ -989,14 +1005,15 @@ if cmd == "poll-task-slot" {
     }
 
     let limitFlags = detectRateLimitOrQuota(bodyJoined)
-    emitAndExit(HelperOutput(
+    let hasStop = findStopButton(win) != nil
+    unlockAndEmit(HelperOutput(
         ok: true,
         code: 0,
         rate_limited: limitFlags.rateLimited,
         quota_exhausted: limitFlags.quotaExhausted,
         conv_id: convId,
         conv_found: true,
-        in_progress: flags.inProgress || (findStopButton(win) != nil),
+        in_progress: flags.inProgress || hasStop,
         needs_attention: flags.needsAttention || (cardTitle != nil && approvedTool == nil),
         confirmation_title: cardTitle,
         confirmation_body: cardBody,
@@ -1013,9 +1030,15 @@ if cmd == "prepare-task-pool" {
         emitAndExit(HelperOutput(ok: false, code: 2, error: "prepare-task-pool 需要 --dir"))
     }
     let count = max(1, min(6, Int(argValue("--count") ?? "6") ?? 6))
+    let uiLockFd = acquireUiDispatchLock()
+    func unlockAndEmit(_ out: HelperOutput) -> Never {
+        releaseUiDispatchLock(uiLockFd)
+        emitAndExit(out)
+    }
+
     let winRes = ensureDedicatedWorkerWindow(axApp, forceNewWindow: false)
     guard let win = winRes.window else {
-        emitAndExit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位后台工作窗口"))
+        unlockAndEmit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位后台工作窗口"))
     }
     _ = ensureSidebarOpen(win)
     var createdIds: [String] = []
@@ -1054,7 +1077,7 @@ if cmd == "prepare-task-pool" {
         usleep(800_000)
     }
 
-    emitAndExit(HelperOutput(
+    unlockAndEmit(HelperOutput(
         ok: !createdIds.isEmpty,
         code: createdIds.isEmpty ? 13 : 0,
         message: "已预建 \(createdIds.count)/\(count) 个后台任务复用槽位（请确认已在 Gemini.app 设置 → 任务 → 关联的文件夹添加 \(mountDir)）",

@@ -6,12 +6,30 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   verify-macos:
     runs-on: macos-15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout SHA-256 repository
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPO_SLUG: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          git init --object-format=sha256 -b main .
+          git remote add origin "${SERVER_URL}/${REPO_SLUG}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')"
+          git -c "http.${SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              -c protocol.version=2 \
+              fetch --no-tags --prune --depth=1 origin "+${TARGET_SHA}:refs/remotes/origin/ci"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse --show-object-format)" = "sha256"
+          git rev-parse HEAD
 
       - name: Verify Swift zero-warning build
         run: |
@@ -34,6 +52,8 @@ jobs:
           bash -n install.sh uninstall.sh scripts/setup.sh scripts/doctor.sh
           bash install.sh --dry-run
           bash uninstall.sh --dry-run
+          ! bash uninstall.sh --prefix "$HOME" --dry-run
+          ! bash uninstall.sh --prefix / --dry-run
 
       - name: Run open-source release privacy & MCP schema audit
         run: |

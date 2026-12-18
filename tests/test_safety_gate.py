@@ -1,4 +1,6 @@
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -174,6 +176,36 @@ class TestSafetyGate(unittest.TestCase):
         )
         self.assertEqual(v_title_body["decision"], "allow", msg=str(v_title_body))
         self.assertEqual(len(compute_card_fingerprint("t", "b")), 64)
+
+    def test_blocks_global_tmp_unexpanded_tilde_and_symlink_escape(self) -> None:
+        v_tmp = audit_confirmation_card(
+            card_title='要运行“run_command”吗？',
+            card_body="python3 /tmp/evil.py",
+            workspace_root="/Users/demo/project",
+        )
+        self.assertEqual(v_tmp["decision"], "needs_human", msg=str(v_tmp))
+
+        v_tilde = audit_confirmation_card(
+            card_title='要运行“view_file”吗？',
+            card_body="Target: ~nonexistent_account_xyz/secret.txt",
+            workspace_root="/Users/demo/project",
+        )
+        self.assertEqual(v_tilde["decision"], "needs_human", msg=str(v_tilde))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outside_file = Path(tmp) / "outside_secret.txt"
+            outside_file.write_text("TOP_SECRET", encoding="utf-8")
+            ws = Path(tmp) / "workspace"
+            ws.mkdir()
+            symlink_path = ws / "innocent_link.txt"
+            os.symlink(str(outside_file), str(symlink_path))
+
+            v_sym = audit_confirmation_card(
+                card_title='要运行“view_file”吗？',
+                card_body="Target: innocent_link.txt",
+                workspace_root=str(ws),
+            )
+            self.assertIn(v_sym["decision"], ("needs_human", "block"), msg=str(v_sym))
 
 
 if __name__ == "__main__":
