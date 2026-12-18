@@ -1,0 +1,27 @@
+# 本机编译产物（由 install.sh / scripts/setup.sh 在用户本机编译）
+bin/gemini-ax-subagent
+
+# 本机路径生成的导入资产（请改用 *.example.json 模板提交）
+gemini-app-bundle/gemini-local-mcp.json
+gemini-app-bundle/*.skill
+
+# Python 缓存与测试产物
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 运行时状态与临时目录
+.gemini-subagents/
+*.bak
+*.tmp
+*.log
+
+# macOS / 编辑器文件
+.DS_Store
+.AppleDouble
+.LSOverride
+.vscode/
+.idea/

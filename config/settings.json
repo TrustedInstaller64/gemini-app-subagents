@@ -1,0 +1,68 @@
+{
+  "max_concurrency": 6,
+  "max_depth": 1,
+  "dispatch_jitter_sec": [1.0, 2.2],
+  "rate_limit_backoff_sec": [5, 15, 45],
+  "default_timeout_min": 15,
+  "mcp_wait_seconds_default": 145,
+  "mcp_wait_seconds_max": 165,
+  "state_dir": "~/.cache/gemini-app-subagents",
+  "close_temp_chat_window_on_done": true,
+  "model_routing": {
+    "deep-research": {
+      "primary": "Carbon High",
+      "fallbacks": ["Carbon", "Neon"],
+      "description": "深度调研固定 Carbon High"
+    },
+    "code": {
+      "primary": "Neon",
+      "fallbacks": ["Carbon High", "Carbon"],
+      "arch_advisor": "Carbon High",
+      "arch_advisor_fallbacks": ["Carbon"],
+      "description": "代码实现固定 Neon，配套 Carbon High 前置架构指导"
+    },
+    "deep-review": {
+      "primary": "Carbon High",
+      "fallbacks": ["Carbon"],
+      "cluster_size": 3,
+      "description": "深度审核固定 Carbon 子代理集群"
+    },
+    "writing": {
+      "primary": "Hydrogen",
+      "fallbacks": ["Carbon"],
+      "description": "文档、降 AIGC 率、自然语言表述固定 Hydrogen"
+    },
+    "general": {
+      "primary": "Neon",
+      "fallbacks": ["Carbon High", "Carbon"],
+      "description": "其余任务默认激进高思考深度（Neon / Carbon High）"
+    }
+  },
+  "safety_gate": {
+    "auto_approve_enabled": true,
+    "allow_workspace_dev_commands": true,
+    "block_system_paths": [
+      "/System",
+      "/Library",
+      "/Applications",
+      "/usr",
+      "/bin",
+      "/sbin",
+      "/etc",
+      "/private/etc"
+    ],
+    "block_sensitive_paths": [
+      ".ssh",
+      ".aws",
+      ".gnupg",
+      ".netrc",
+      ".npmrc",
+      ".pypirc",
+      "Keychain",
+      "config.json",
+      "Cookies",
+      "oauth",
+      "credentials"
+    ]
+  }
+}

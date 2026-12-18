@@ -1,0 +1,40 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Swift zero-warning build
+        run: |
+          swiftc --version
+          swiftc -O -warnings-as-errors \
+            -framework Cocoa \
+            -framework ApplicationServices \
+            src/ax_subagent_helper.swift \
+            -o /tmp/gemini-ax-subagent-ci
+          /tmp/gemini-ax-subagent-ci --version
+          rm -f /tmp/gemini-ax-subagent-ci
+
+      - name: Run unit tests on macOS system Python 3.9+
+        run: |
+          /usr/bin/python3 --version
+          /usr/bin/python3 -m unittest discover -s tests -v
+
+      - name: Lint shell scripts & verify dry-run flows
+        run: |
+          bash -n install.sh uninstall.sh scripts/setup.sh scripts/doctor.sh
+          bash install.sh --dry-run
+          bash uninstall.sh --dry-run
+
+      - name: Run open-source release privacy & MCP schema audit
+        run: |
+          /usr/bin/python3 scripts/release_audit.py

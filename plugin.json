@@ -1,0 +1,15 @@
+{
+  "name": "gemini-app-subagents",
+  "displayName": "Gemini App 自派生子代理引擎",
+  "version": "1.0.0",
+  "author": "TrustedInstaller64",
+  "homepage": "https://github.com/TrustedInstaller64/gemini-app-subagents",
+  "repository": "https://github.com/TrustedInstaller64/gemini-app-subagents",
+  "description": "赋能 macOS 原生 Gemini.app（聊天模式与任务模式）自派生多路隔离上下文子代理，100% 消耗 Gemini App 订阅额度，内置五档模型路由、分级安全确认门禁与 Git Worktree 并行写隔离。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "如何将 gemini-app-subagents 挂载到本机 Gemini.app 的本地 MCP 与技能面板？",
+    "运行 gemini-app-subagents 体检脚本检查辅助功能权限、槽位池与 Schema 合规性",
+    "查看当前 gemini-app-subagents 的五档模型选档配置与并发节流参数"
+  ]
+}

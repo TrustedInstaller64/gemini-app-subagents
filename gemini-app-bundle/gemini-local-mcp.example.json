@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "gemini-subagents": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "/Users/YOUR_USERNAME/.gemini/config/plugins/gemini-app-subagents/bin/gemini-subagent-mcp"
+      ],
+      "description": "Gemini.app 内部自派生多路子代理引擎（聊天模式 @gemini-subagents 与任务模式通用，100% 消耗 Gemini App 订阅额度）"
+    }
+  }
+}

@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Gemini.app 专属并发非阻塞 stdio MCP Server（JSON-RPC 2.0，零第三方依赖）。
+
+仅用于挂载到 macOS 原生 Gemini.app（Custom Local MCP），赋能 Gemini.app 在聊天模式（@ 提及）
+和任务模式下派生独立上下文的 Gemini.app 子代理（100% 消耗 Gemini App 订阅额度）。
+所有暴露的工具 Schema 均经过 schema_cleaner 扁平化清洗，100% 兼容 Gemini RegisterDevice。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Dict, List
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+
+from lib.orchestrator import SubagentOrchestrator  # noqa: E402
+from lib.schema_cleaner import sanitize_tools, validate_gemini_register_device_compat  # noqa: E402
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "gemini-app-subagents", "version": "1.0.0"}
+
+RAW_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "spawn_subagent",
+        "description": "在后台独立窗口或任务槽位派生单个 Gemini.app 子代理（消耗 Gemini App 订阅额度），自动按五档路由选模并强制 max_depth=1 防套娃。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "给子代理的完整任务指令与预期输出格式"},
+                "role": {"type": "string", "description": "子代理角色名（如 调研员、架构师、审校员）"},
+                "task_type": {
+                    "type": "string",
+                    "enum": ["auto", "deep-research", "code", "deep-review", "writing", "general"],
+                    "description": "任务分类：deep-research固定Carbon High，code固定Neon，deep-review固定Carbon，writing/降AI固定Hydrogen，general激进高配",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["auto", "chat", "task"],
+                    "description": "运行模式：chat走临时对话无痕秒开，task走预建槽位读写文件跑测试，auto自动判定",
+                },
+                "model": {"type": "string", "description": "可选显式覆盖模型名（如 Carbon High、Neon、Hydrogen）"},
+                "dir": {"type": "string", "description": "可选项目绝对路径（task模式或代码任务填写）"},
+                "writable": {"type": "boolean", "description": "是否允许修改代码（true时自动建临时git worktree隔离防踩踏）"},
+                "timeout_min": {"type": "integer", "description": "后台总超时分钟数（默认15）"},
+                "wait_seconds": {"type": "integer", "description": "同步等待上限秒数（默认145，超时不杀进程平滑返回running）"},
+                "background": {"type": "boolean", "description": "设为true立即后台异步返回run_id"},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "spawn_parallel",
+        "description": "一次性并行派生最多 6 个隔离上下文 Gemini.app 子代理（超额自动排队、限流指数退避），适合多视角调研或并行拆解。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "description": "并行子代理任务数组，每项含 prompt 及可选 role/task_type/mode/model/dir/writable",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "role": {"type": "string", "description": "子代理角色名"},
+                            "prompt": {"type": "string", "description": "子任务指令"},
+                            "task_type": {"type": "string", "description": "任务分类（auto/deep-research/code/deep-review/writing/general）"},
+                            "mode": {"type": "string", "description": "运行模式（auto/chat/task）"},
+                            "model": {"type": "string", "description": "可选显式模型覆盖"},
+                            "dir": {"type": "string", "description": "可选项目目录绝对路径"},
+                            "writable": {"type": "boolean", "description": "是否启用临时worktree隔离写代码"},
+                        },
+                        "required": ["prompt"],
+                    },
+                },
+                "max_concurrency": {"type": "integer", "description": "并发上限（1至6，默认6）"},
+                "wait_seconds": {"type": "integer", "description": "同步等待秒数上限（默认145）"},
+                "background": {"type": "boolean", "description": "是否立即后台返回run_id"},
+            },
+            "required": ["tasks"],
+        },
+    },
+    {
+        "name": "spawn_code_pair",
+        "description": "代码专项双阶流水线：先派 Carbon High 产出架构指导蓝图，再派 Neon 在独立临时 git worktree 中落地编码与自测并回传 diff。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "完整编码需求与验收标准"},
+                "dir": {"type": "string", "description": "目标代码仓库绝对路径"},
+                "writable": {"type": "boolean", "description": "是否允许在独立worktree修改源码（默认true）"},
+                "timeout_min": {"type": "integer", "description": "超时分钟数（默认15）"},
+                "wait_seconds": {"type": "integer", "description": "同步等待秒数上限（默认145）"},
+                "background": {"type": "boolean", "description": "是否后台异步启动"},
+            },
+            "required": ["prompt", "dir"],
+        },
+    },
+    {
+        "name": "spawn_review_cluster",
+        "description": "深度审核专项：固定派生 3 至 6 个 Carbon High 并行子代理从正确性、安全性、架构可靠性等独立视角交叉盲审。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "待审核的方案正文、Diff、文件路径或评审范围说明"},
+                "dir": {"type": "string", "description": "可选代码仓库绝对路径（提供后走只读task模式直接读仓）"},
+                "perspectives": {
+                    "type": "array",
+                    "description": "可选自定义审核视角数组（最多6项；省略则用默认3视角）",
+                    "items": {"type": "string", "description": "单个审核视角名称"},
+                },
+                "mode": {"type": "string", "enum": ["auto", "chat", "task"], "description": "执行模式（默认auto）"},
+                "wait_seconds": {"type": "integer", "description": "同步等待秒数上限（默认145）"},
+                "background": {"type": "boolean", "description": "是否后台异步启动"},
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "subagent_status",
+        "description": "按 run_id 查询或等待后台子代理运行状态、各子代理完整结果与 git diff；不传 run_id 时列出近期运行记录。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "string", "description": "要查询的 run_id（省略则列出近期任务）"},
+                "wait_seconds": {"type": "integer", "description": "若仍在运行，最多继续阻塞等待的秒数（默认0立即返回）"},
+            },
+        },
+    },
+]
+
+CLEAN_TOOLS = sanitize_tools(RAW_TOOLS)
+
+
+class StdioMcpServer:
+    def __init__(self, orchestrator: SubagentOrchestrator) -> None:
+        self.orchestrator = orchestrator
+        self._write_lock = threading.Lock()
+
+    def _send(self, msg: Dict[str, Any]) -> None:
+        raw = json.dumps(msg, ensure_ascii=False)
+        with self._write_lock:
+            sys.stdout.write(raw + "\n")
+            sys.stdout.flush()
+
+    def _send_result(self, req_id: Any, result: Dict[str, Any]) -> None:
+        self._send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def _send_error(self, req_id: Any, code: int, message: str) -> None:
+        self._send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+    def _handle_tool_call(self, req_id: Any, params: Dict[str, Any]) -> None:
+        name = str(params.get("name") or "")
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            self._send_error(req_id, -32602, "arguments 必须是 JSON 对象")
+            return
+
+        try:
+            if name == "spawn_subagent":
+                res = self.orchestrator.spawn_subagent(
+                    prompt=str(args.get("prompt") or ""),
+                    role=str(args.get("role") or "subagent"),
+                    task_type=str(args.get("task_type") or "auto"),
+                    mode=str(args.get("mode") or "auto"),
+                    model=str(args.get("model") or ""),
+                    dir_path=str(args.get("dir") or ""),
+                    writable=bool(args.get("writable", False)),
+                    timeout_min=args.get("timeout_min"),
+                    wait_seconds=float(args.get("wait_seconds", 145)),
+                    background=bool(args.get("background", False)),
+                )
+            elif name == "spawn_parallel":
+                res = self.orchestrator.spawn_parallel(
+                    tasks=list(args.get("tasks") or []),
+                    max_concurrency=args.get("max_concurrency"),
+                    wait_seconds=float(args.get("wait_seconds", 145)),
+                    background=bool(args.get("background", False)),
+                )
+            elif name == "spawn_code_pair":
+                res = self.orchestrator.spawn_code_pair(
+                    prompt=str(args.get("prompt") or ""),
+                    dir_path=str(args.get("dir") or ""),
+                    writable=bool(args.get("writable", True)),
+                    timeout_min=args.get("timeout_min"),
+                    wait_seconds=float(args.get("wait_seconds", 145)),
+                    background=bool(args.get("background", False)),
+                )
+            elif name == "spawn_review_cluster":
+                res = self.orchestrator.spawn_review_cluster(
+                    target=str(args.get("target") or ""),
+                    dir_path=str(args.get("dir") or ""),
+                    perspectives=args.get("perspectives"),
+                    mode=str(args.get("mode") or "auto"),
+                    wait_seconds=float(args.get("wait_seconds", 145)),
+                    background=bool(args.get("background", False)),
+                )
+            elif name == "subagent_status":
+                rid = str(args.get("run_id") or "").strip()
+                if rid:
+                    res = self.orchestrator.get_run_status(
+                        run_id=rid,
+                        wait_seconds=float(args.get("wait_seconds", 0)),
+                    )
+                else:
+                    res = {"ok": True, "runs": self.orchestrator.list_runs()}
+            else:
+                self._send_error(req_id, -32601, f"未知工具: {name}")
+                return
+
+            is_err = not bool(res.get("ok", False)) and res.get("status") != "running"
+            self._send_result(
+                req_id,
+                {
+                    "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
+                    "isError": is_err,
+                },
+            )
+        except Exception as exc:
+            self._send_result(
+                req_id,
+                {
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            )
+
+    def handle_request(self, req: Dict[str, Any]) -> None:
+        method = req.get("method")
+        req_id = req.get("id")
+        params = req.get("params") or {}
+
+        if method == "notifications/initialized" or req_id is None:
+            return
+        if method == "initialize":
+            self._send_result(
+                req_id,
+                {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": SERVER_INFO,
+                },
+            )
+            return
+        if method == "ping":
+            self._send_result(req_id, {})
+            return
+        if method == "tools/list":
+            self._send_result(req_id, {"tools": CLEAN_TOOLS})
+            return
+        if method == "tools/call":
+            # 独立工作线程执行长任务，确保同一连接上的 ping 与 subagent_status 毫秒级非阻塞返回
+            th = threading.Thread(target=self._handle_tool_call, args=(req_id, params), daemon=True)
+            th.start()
+            return
+
+        self._send_error(req_id, -32601, f"不支持的方法: {method}")
+
+    def serve_forever(self) -> None:
+        compat_errs = validate_gemini_register_device_compat(CLEAN_TOOLS)
+        if compat_errs:
+            sys.stderr.write(f"[FATAL] MCP Schema 校验未通过: {compat_errs}\n")
+            sys.exit(2)
+
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                self._send_error(None, -32700, f"JSON 解析错误: {exc}")
+                continue
+            if isinstance(req, dict):
+                self.handle_request(req)
+
+
+def main() -> None:
+    orch = SubagentOrchestrator()
+    StdioMcpServer(orch).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

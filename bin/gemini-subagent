@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Gemini.app 自派生子代理同构本地 CLI。
+
+供 Gemini.app 任务模式（经 device_tools_agent run_command）与终端运维统一调用。
+当指定 `--background` 时，通过独立脱离会话的 `_bg-worker` 子进程承载后台调度，
+避免 CLI 主进程退出导致后台任务中断。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+
+from lib import __version__  # noqa: E402
+from lib.model_router import resolve_model_plan  # noqa: E402
+from lib.orchestrator import SubagentOrchestrator, check_recursion_guard  # noqa: E402
+
+
+def _read_text_arg(text: str, file_path: str) -> str:
+    if file_path:
+        return Path(file_path).read_text(encoding="utf-8")
+    return text or ""
+
+
+def _emit(data: Dict[str, Any]) -> int:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return 0 if data.get("ok", False) or data.get("status") == "running" else 1
+
+
+def _spawn_detached_worker(orch: SubagentOrchestrator, kind: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """派生独立脱离会话的后台子进程执行长任务，并立即返回 run_id 与 worker_pid。"""
+    run_id = f"gsub-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    spec_file = orch.state_dir / "prompts" / f"{run_id}_bgspec.json"
+    log_file = orch.state_dir / "logs" / f"{run_id}.log"
+
+    spec_file.write_text(
+        json.dumps({"run_id": run_id, "kind": kind, "payload": payload}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    # 先写入初始占位状态，确保调用方立刻查 status 可见
+    initial_state: Dict[str, Any] = {
+        "ok": True,
+        "run_id": run_id,
+        "kind": kind,
+        "status": "running",
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
+        "finished_at": None,
+        "log_path": str(log_file),
+        "agents": [],
+    }
+
+    with open(log_file, "ab") as log_fh:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "_bg-worker", "--spec-file", str(spec_file)],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+        )
+
+    initial_state["worker_pid"] = proc.pid
+    orch._persist_run(initial_state)
+    return initial_state
+
+
+def _run_bg_worker(spec_file: str) -> int:
+    spec = json.loads(Path(spec_file).read_text(encoding="utf-8"))
+    run_id = str(spec["run_id"])
+    kind = str(spec["kind"])
+    payload = dict(spec.get("payload") or {})
+
+    orch = SubagentOrchestrator()
+    # 独立后台子进程内同步等待到完整结束（不限 165s 截断）
+    max_wait = max(3600.0, float(payload.get("timeout_min") or 15) * 60.0 + 120.0)
+    orch.settings["mcp_wait_seconds_max"] = max_wait
+
+    if kind == "single":
+        res = orch.spawn_subagent(
+            prompt=str(payload.get("prompt") or ""),
+            role=str(payload.get("role") or "subagent"),
+            task_type=str(payload.get("task_type") or "auto"),
+            mode=str(payload.get("mode") or "auto"),
+            model=str(payload.get("model") or ""),
+            dir_path=str(payload.get("dir") or ""),
+            writable=bool(payload.get("writable", False)),
+            timeout_min=payload.get("timeout_min"),
+            wait_seconds=max_wait,
+            background=False,
+            run_id_override=run_id,
+        )
+    elif kind == "parallel":
+        res = orch.spawn_parallel(
+            tasks=list(payload.get("tasks") or []),
+            max_concurrency=payload.get("max_concurrency"),
+            wait_seconds=max_wait,
+            background=False,
+            run_id_override=run_id,
+        )
+    elif kind == "code_pair":
+        res = orch.spawn_code_pair(
+            prompt=str(payload.get("prompt") or ""),
+            dir_path=str(payload.get("dir") or ""),
+            writable=bool(payload.get("writable", True)),
+            timeout_min=payload.get("timeout_min"),
+            wait_seconds=max_wait,
+            background=False,
+            run_id_override=run_id,
+        )
+    elif kind == "review_cluster":
+        res = orch.spawn_review_cluster(
+            target=str(payload.get("target") or ""),
+            dir_path=str(payload.get("dir") or ""),
+            perspectives=payload.get("perspectives"),
+            mode=str(payload.get("mode") or "auto"),
+            wait_seconds=max_wait,
+            background=False,
+            run_id_override=run_id,
+        )
+    else:
+        res = {"ok": False, "error": f"未知后台任务类型: {kind}"}
+
+    return 0 if res.get("ok") else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="gemini-subagent", description="Gemini.app 自派生子代理调度 CLI")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_d = sub.add_parser("dispatch", help="派发单个子代理（Chat 临时对话或 Task 槽位）")
+    sp_d.add_argument("--prompt", default="", help="子任务指令文本")
+    sp_d.add_argument("--prompt-file", default="", help="从文件读取子任务指令")
+    sp_d.add_argument("--role", default="subagent", help="子代理角色名")
+    sp_d.add_argument("--task-type", default="auto", choices=["auto", "deep-research", "code", "deep-review", "writing", "general"])
+    sp_d.add_argument("--mode", default="auto", choices=["auto", "chat", "task"])
+    sp_d.add_argument("--model", default="", help="可选显式模型覆盖")
+    sp_d.add_argument("--dir", default="", help="项目绝对路径")
+    sp_d.add_argument("--writable", action="store_true", help="允许通过临时 git worktree 修改代码")
+    sp_d.add_argument("--timeout-min", type=int, default=15)
+    sp_d.add_argument("--wait-seconds", type=int, default=145)
+    sp_d.add_argument("--background", action="store_true")
+
+    sp_p = sub.add_parser("parallel", help="从 JSON 文件批量并行派发最多 6 路子代理")
+    sp_p.add_argument("--tasks-file", required=True, help="包含任务数组的 JSON 文件路径")
+    sp_p.add_argument("--max-concurrency", type=int, default=6)
+    sp_p.add_argument("--wait-seconds", type=int, default=145)
+    sp_p.add_argument("--background", action="store_true")
+
+    sp_c = sub.add_parser("code-pair", help="Carbon High 架构指导 -> Neon 独立 worktree 代码实现")
+    sp_c.add_argument("--prompt", default="")
+    sp_c.add_argument("--prompt-file", default="")
+    sp_c.add_argument("--dir", required=True)
+    sp_c.add_argument("--readonly", action="store_true", help="仅产出分析不写代码")
+    sp_c.add_argument("--timeout-min", type=int, default=15)
+    sp_c.add_argument("--wait-seconds", type=int, default=145)
+    sp_c.add_argument("--background", action="store_true")
+
+    sp_r = sub.add_parser("review-cluster", help="Carbon High 并行深审子代理集群")
+    sp_r.add_argument("--target", default="")
+    sp_r.add_argument("--target-file", default="")
+    sp_r.add_argument("--dir", default="")
+    sp_r.add_argument("--perspectives", default="", help="逗号分隔自定义审核视角")
+    sp_r.add_argument("--mode", default="auto", choices=["auto", "chat", "task"])
+    sp_r.add_argument("--wait-seconds", type=int, default=145)
+    sp_r.add_argument("--background", action="store_true")
+
+    sp_s = sub.add_parser("status", help="查询指定 run_id 或列出近期运行记录")
+    sp_s.add_argument("--run-id", default="")
+    sp_s.add_argument("--wait-seconds", type=int, default=0)
+
+    sp_pool = sub.add_parser("prepare-pool", help="为指定已关联父目录预建 6 个后台任务复用槽位")
+    sp_pool.add_argument("--dir", required=True)
+    sp_pool.add_argument("--count", type=int, default=6)
+
+    sp_wa = sub.add_parser("worktree-apply", help="将子代理临时 worktree 补丁安全合入主仓库并可选清理")
+    sp_wa.add_argument("--run-id", required=True)
+    sp_wa.add_argument("--agent-id", required=True)
+    sp_wa.add_argument("--keep", action="store_true", help="合入后保留 worktree 不自动清理")
+
+    sp_wc = sub.add_parser("worktree-clean", help="清理指定子代理的临时 worktree 与临时分支")
+    sp_wc.add_argument("--run-id", required=True)
+    sp_wc.add_argument("--agent-id", required=True)
+
+    sp_rt = sub.add_parser("route-preview", help="预览给定任务类型的五档模型选档结果")
+    sp_rt.add_argument("--task-type", default="auto")
+    sp_rt.add_argument("--prompt", default="")
+    sp_rt.add_argument("--model", default="")
+
+    sub.add_parser("doctor", help="运行本机 AX 权限、二进制与环境自检")
+
+    sp_bg = sub.add_parser("_bg-worker", help=argparse.SUPPRESS)
+    sp_bg.add_argument("--spec-file", required=True)
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    if args.cmd == "_bg-worker":
+        return _run_bg_worker(args.spec_file)
+
+    orch = SubagentOrchestrator()
+
+    if args.cmd == "route-preview":
+        return _emit({"ok": True, **resolve_model_plan(task_type=args.task_type, prompt=args.prompt, explicit_model=args.model)})
+
+    if args.cmd == "doctor":
+        ax = orch.backend.check()
+        pool = orch.load_task_pool()
+        return _emit({"ok": bool(ax.get("ok")), "ax_check": ax, "task_pool": pool, "state_dir": str(orch.state_dir)})
+
+    if args.cmd == "prepare-pool":
+        res = orch.backend.prepare_task_pool(mount_dir=args.dir, count=args.count)
+        if res.get("ok") and isinstance(res.get("conv_ids"), list):
+            reg = orch.register_pool_slots(args.dir, res["conv_ids"])
+            res["registered"] = reg
+        return _emit(res)
+
+    if args.cmd == "dispatch":
+        prompt = _read_text_arg(args.prompt, args.prompt_file)
+        guard = check_recursion_guard(prompt=prompt, settings=orch.settings)
+        if not guard["ok"]:
+            return _emit(guard)
+        if args.background:
+            return _emit(
+                _spawn_detached_worker(
+                    orch,
+                    "single",
+                    {
+                        "prompt": prompt,
+                        "role": args.role,
+                        "task_type": args.task_type,
+                        "mode": args.mode,
+                        "model": args.model,
+                        "dir": args.dir,
+                        "writable": args.writable,
+                        "timeout_min": args.timeout_min,
+                    },
+                )
+            )
+        return _emit(
+            orch.spawn_subagent(
+                prompt=prompt,
+                role=args.role,
+                task_type=args.task_type,
+                mode=args.mode,
+                model=args.model,
+                dir_path=args.dir,
+                writable=args.writable,
+                timeout_min=args.timeout_min,
+                wait_seconds=args.wait_seconds,
+                background=False,
+            )
+        )
+
+    if args.cmd == "parallel":
+        tasks = json.loads(Path(args.tasks_file).read_text(encoding="utf-8"))
+        for t in tasks:
+            guard = check_recursion_guard(prompt=str(t.get("prompt") or ""), settings=orch.settings)
+            if not guard["ok"]:
+                return _emit(guard)
+        if args.background:
+            return _emit(
+                _spawn_detached_worker(
+                    orch,
+                    "parallel",
+                    {"tasks": tasks, "max_concurrency": args.max_concurrency},
+                )
+            )
+        return _emit(
+            orch.spawn_parallel(
+                tasks=tasks,
+                max_concurrency=args.max_concurrency,
+                wait_seconds=args.wait_seconds,
+                background=False,
+            )
+        )
+
+    if args.cmd == "code-pair":
+        prompt = _read_text_arg(args.prompt, args.prompt_file)
+        guard = check_recursion_guard(prompt=prompt, settings=orch.settings)
+        if not guard["ok"]:
+            return _emit(guard)
+        if args.background:
+            return _emit(
+                _spawn_detached_worker(
+                    orch,
+                    "code_pair",
+                    {
+                        "prompt": prompt,
+                        "dir": args.dir,
+                        "writable": not args.readonly,
+                        "timeout_min": args.timeout_min,
+                    },
+                )
+            )
+        return _emit(
+            orch.spawn_code_pair(
+                prompt=prompt,
+                dir_path=args.dir,
+                writable=not args.readonly,
+                timeout_min=args.timeout_min,
+                wait_seconds=args.wait_seconds,
+                background=False,
+            )
+        )
+
+    if args.cmd == "review-cluster":
+        target = _read_text_arg(args.target, args.target_file)
+        persp = [x.strip() for x in args.perspectives.split(",") if x.strip()] if args.perspectives else None
+        if args.background:
+            return _emit(
+                _spawn_detached_worker(
+                    orch,
+                    "review_cluster",
+                    {"target": target, "dir": args.dir, "perspectives": persp, "mode": args.mode},
+                )
+            )
+        return _emit(
+            orch.spawn_review_cluster(
+                target=target,
+                dir_path=args.dir,
+                perspectives=persp,
+                mode=args.mode,
+                wait_seconds=args.wait_seconds,
+                background=False,
+            )
+        )
+
+    if args.cmd == "status":
+        if args.run_id:
+            return _emit(orch.get_run_status(args.run_id, wait_seconds=args.wait_seconds))
+        return _emit({"ok": True, "runs": orch.list_runs()})
+
+    if args.cmd == "worktree-apply":
+        return _emit(orch.apply_agent_worktree(args.run_id, args.agent_id, cleanup=not args.keep))
+
+    if args.cmd == "worktree-clean":
+        return _emit(orch.clean_agent_worktree(args.run_id, args.agent_id))
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
