@@ -50,17 +50,23 @@ func sha256Hex(_ text: String) -> String {
     return digest.map { String(format: "%02x", $0) }.joined()
 }
 
-/// 跨进程 UI 派发临界区互斥锁（仅锁住建窗/切模/发送阶段，发送后立即解锁实现真正并行推理）。
+/// 跨进程 UI 派发临界区互斥锁（展开 ~、自动建私有状态目录；仅锁住 UI 操作临界区）。
 func acquireUiDispatchLock() -> Int32 {
-    let lockPath: String
-    if let stateDir = ProcessInfo.processInfo.environment["GEMINI_SUBAGENT_STATE_DIR"], !stateDir.isEmpty {
-        lockPath = (stateDir as NSString).appendingPathComponent("ax_ui.lock")
+    let rawDir: String
+    if let envDir = ProcessInfo.processInfo.environment["GEMINI_SUBAGENT_STATE_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !envDir.isEmpty {
+        rawDir = envDir
     } else {
-        lockPath = "/tmp/gemini-app-subagents-ax-ui.lock"
+        rawDir = "~/.cache/gemini-app-subagents"
     }
+    let dirPath = (rawDir as NSString).expandingTildeInPath
+    try? FileManager.default.createDirectory(atPath: dirPath, withIntermediateDirectories: true, attributes: nil)
+    let lockPath = (dirPath as NSString).appendingPathComponent("ax_ui.lock")
     let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
     if fd >= 0 {
         _ = flock(fd, LOCK_EX)
+    } else if let msg = "[warn] 无法打开 UI 互斥锁文件 \(lockPath) (errno=\(errno))\n".data(using: .utf8) {
+        FileHandle.standardError.write(msg)
     }
     return fd
 }
@@ -441,6 +447,20 @@ func detectRateLimitOrQuota(_ text: String) -> (rateLimited: Bool, quotaExhauste
     return (rl, qe)
 }
 
+/// 仅对独立短小报错横幅节点检测限流/限额，避免用户 Prompt 或长篇技术回复讨论限额概念触发误杀。
+func detectRateLimitOrQuotaFromNodes(_ nodes: [String]) -> (rateLimited: Bool, quotaExhausted: Bool) {
+    let nonEmpty = nodes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    guard !nonEmpty.isEmpty, nonEmpty.count <= 4 else { return (false, false) }
+    var rl = false
+    var qe = false
+    for node in nonEmpty where node.count <= 240 {
+        let f = detectRateLimitOrQuota(node)
+        if f.rateLimited { rl = true }
+        if f.quotaExhausted { qe = true }
+    }
+    return (rl, qe)
+}
+
 func dismissBackupCardIfPresent(_ win: AXUIElement) -> Bool {
     var groups: [AXUIElement] = []
     axFindAll(win, maxDepth: 16, pred: { axString($0, kAXRoleAttribute) == "AXGroup" }, out: &groups)
@@ -539,10 +559,24 @@ func isAllowButton(_ el: AXUIElement) -> Bool {
     return t == "允许" || t == "Allow" || d == "允许" || d == "Allow"
 }
 
+func isCardActionButton(_ el: AXUIElement) -> Bool {
+    if isAllowButton(el) { return true }
+    guard axString(el, kAXRoleAttribute) == "AXButton",
+          axBool(el, kAXEnabledAttribute) == true else { return false }
+    let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let labels = [t, d]
+    let keywords = ["拒绝", "deny", "取消", "cancel", "继续", "continue", "结账", "check out", "登录", "sign in", "验证", "verify", "购买", "pay"]
+    return labels.contains { lbl in
+        !lbl.isEmpty && keywords.contains(where: { lbl == $0 || lbl.contains($0) })
+    }
+}
+
 func inspectConfirmationCard(
     _ win: AXUIElement,
     approveIfVerified: Bool,
-    expectedCardSha256: String? = nil
+    expectedCardSha256: String? = nil,
+    sidebarNeedsAttention: Bool = false
 ) -> (title: String?, body: String?, sha256: String?, truncated: Bool, approvedTool: String?) {
     let content = findContentContainer(win)
     var titleEls: [AXUIElement] = []
@@ -557,53 +591,74 @@ func inspectConfirmationCard(
         }
     }, out: &titleEls)
 
-    guard let titleEl = titleEls.last else {
+    guard !titleEls.isEmpty else {
         return (nil, nil, nil, false, nil)
     }
-    let rawTitle = [axString(titleEl, kAXValueAttribute), axString(titleEl, kAXTitleAttribute), axString(titleEl, kAXDescriptionAttribute)]
-        .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
 
-    var cardContainer = axParent(titleEl)
-    var cardBodyTexts: [String] = []
-    var allowBtn: AXUIElement? = nil
     let uiLabelNoise: Set<String> = ["允许", "Allow", "拒绝", "Deny", "取消", "Cancel", "始终允许", "Always Allow"]
+    // 倒序查找最新一张存在活跃交互按钮的真实确认卡，忽略纯对话正文或历史已消亡卡片残留
+    for titleEl in titleEls.reversed() {
+        let rawTitle = [axString(titleEl, kAXValueAttribute), axString(titleEl, kAXTitleAttribute), axString(titleEl, kAXDescriptionAttribute)]
+            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+        let matchedTool = matchToolConfirmationTitle(rawTitle)
 
-    for _ in 0..<4 {
-        guard let container = cardContainer, !CFEqual(container, win) else { break }
-        var texts: [String] = []
-        collectContentTexts(container, maxDepth: 5, skipEl: titleEl, out: &texts)
-        let filtered = texts.filter { t in
-            t != rawTitle && !uiLabelNoise.contains(t)
-        }
-        if !filtered.isEmpty { cardBodyTexts = filtered }
+        var cardContainer = axParent(titleEl)
+        var cardBodyTexts: [String] = []
+        var allowBtn: AXUIElement? = nil
+        var hasActionBtn = false
 
-        var btns: [AXUIElement] = []
-        axFindAll(container, maxDepth: 4, pred: isAllowButton, out: &btns)
-        if btns.count == 1 {
-            allowBtn = btns[0]
-            break
+        for _ in 0..<4 {
+            guard let container = cardContainer, !CFEqual(container, win) else { break }
+            var texts: [String] = []
+            collectContentTexts(container, maxDepth: 5, skipEl: titleEl, out: &texts)
+            let filtered = texts.filter { t in
+                t != rawTitle && !uiLabelNoise.contains(t)
+            }
+            if !filtered.isEmpty { cardBodyTexts = filtered }
+
+            var allowBtns: [AXUIElement] = []
+            axFindAll(container, maxDepth: 4, pred: isAllowButton, out: &allowBtns)
+            if allowBtns.count == 1 {
+                allowBtn = allowBtns[0]
+                hasActionBtn = true
+                break
+            }
+            var actionBtns: [AXUIElement] = []
+            axFindAll(container, maxDepth: 4, pred: isCardActionButton, out: &actionBtns)
+            if !actionBtns.isEmpty {
+                hasActionBtn = true
+            }
+            cardContainer = axParent(container)
         }
-        cardContainer = axParent(container)
+
+        // 工具确认卡必须具备启用态「允许」按钮；支付/登录高风险卡须伴随侧边栏需注意态或同容器启用态操作按钮
+        if matchedTool != nil {
+            guard allowBtn != nil else { continue }
+        } else {
+            guard sidebarNeedsAttention || hasActionBtn else { continue }
+        }
+
+        let fullBody = cardBodyTexts.joined(separator: "\n")
+        let maxBodyChars = 16384
+        let isTruncated = fullBody.count > maxBodyChars
+        let bodyJoined = isTruncated ? String(fullBody.prefix(maxBodyChars)) : fullBody
+        let cardSha = sha256Hex("\(rawTitle.trimmingCharacters(in: .whitespacesAndNewlines))\n---\n\(bodyJoined.trimmingCharacters(in: .whitespacesAndNewlines))")
+
+        var approved: String? = nil
+        if approveIfVerified,
+           !isTruncated,
+           let expected = expectedCardSha256, !expected.isEmpty,
+           expected.lowercased() == cardSha.lowercased(),
+           let btn = allowBtn,
+           let toolName = matchedTool {
+            if axPress(btn) == .success {
+                approved = toolName
+            }
+        }
+        return (rawTitle, bodyJoined, cardSha, isTruncated, approved)
     }
 
-    let fullBody = cardBodyTexts.joined(separator: "\n")
-    let maxBodyChars = 16384
-    let isTruncated = fullBody.count > maxBodyChars
-    let bodyJoined = isTruncated ? String(fullBody.prefix(maxBodyChars)) : fullBody
-    let cardSha = sha256Hex("\(rawTitle.trimmingCharacters(in: .whitespacesAndNewlines))\n---\n\(bodyJoined.trimmingCharacters(in: .whitespacesAndNewlines))")
-
-    var approved: String? = nil
-    if approveIfVerified,
-       !isTruncated,
-       let expected = expectedCardSha256, !expected.isEmpty,
-       expected.lowercased() == cardSha.lowercased(),
-       let btn = allowBtn,
-       let toolName = matchToolConfirmationTitle(rawTitle) {
-        if axPress(btn) == .success {
-            approved = toolName
-        }
-    }
-    return (rawTitle, bodyJoined, cardSha, isTruncated, approved)
+    return (nil, nil, nil, false, nil)
 }
 
 // MARK: - Sidebar Conversation Lookup
@@ -832,9 +887,9 @@ if cmd == "run-temp-chat" {
 
         var curTexts: [String] = []
         collectContentTexts(findContentContainer(win), out: &curTexts)
-        let joinedAll = curTexts.joined(separator: "\n")
-        let flags = detectRateLimitOrQuota(joinedAll)
-        if flags.rateLimited || flags.quotaExhausted {
+        let answerDelta = filterAssistantDelta(curTexts)
+        let flags = detectRateLimitOrQuotaFromNodes(answerDelta)
+        if !isRunning && (flags.rateLimited || flags.quotaExhausted) {
             cleanupAndEmit(HelperOutput(
                 ok: false,
                 code: 19,
@@ -845,7 +900,6 @@ if cmd == "run-temp-chat" {
             ))
         }
 
-        let answerDelta = filterAssistantDelta(curTexts)
         let answerJoined = answerDelta.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         if !isRunning && !answerJoined.isEmpty && (sawRunning || !answerDelta.isEmpty) {
             if answerJoined == lastAnswerJoined {
@@ -984,13 +1038,15 @@ if cmd == "poll-task-slot" {
     var lastText: String? = nil
     var bodyJoined = ""
 
+    var tailBannerNodes: [String] = []
     if flags.needsAttention || approveVerified || !flags.inProgress {
         _ = axPress(slot.el)
         usleep(200_000)
         let card = inspectConfirmationCard(
             win,
             approveIfVerified: approveVerified,
-            expectedCardSha256: expectedCardSha
+            expectedCardSha256: expectedCardSha,
+            sidebarNeedsAttention: flags.needsAttention
         )
         cardTitle = card.title
         cardBody = card.body
@@ -1002,9 +1058,10 @@ if cmd == "poll-task-slot" {
         collectContentTexts(findContentContainer(win), out: &texts)
         bodyJoined = String(texts.joined(separator: "\n").suffix(4000))
         lastText = texts.last
+        tailBannerNodes = Array(texts.suffix(2))
     }
 
-    let limitFlags = detectRateLimitOrQuota(bodyJoined)
+    let limitFlags = detectRateLimitOrQuotaFromNodes(tailBannerNodes)
     let hasStop = findStopButton(win) != nil
     unlockAndEmit(HelperOutput(
         ok: true,

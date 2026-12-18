@@ -89,20 +89,34 @@ SENSITIVE_PATH_TOKENS = [
     "/library/application support/com.google.geminimacos",
 ]
 
-SAFE_WORKSPACE_TOOLS = {
+READ_WORKSPACE_TOOLS = {
     "list_dir",
     "view_file",
     "find_by_name",
     "grep_search",
     "find_folders",
-    "write_to_file",
-    "replace_file_content",
-    "multi_replace_file_content",
     "command_status",
     "search",
     "browse",
     "read_file",
 }
+
+WRITE_WORKSPACE_TOOLS = {
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+}
+
+PATH_SENSITIVE_TOOLS = {
+    "list_dir",
+    "view_file",
+    "find_by_name",
+    "grep_search",
+    "find_folders",
+    "read_file",
+} | WRITE_WORKSPACE_TOOLS
+
+SAFE_WORKSPACE_TOOLS = READ_WORKSPACE_TOOLS | WRITE_WORKSPACE_TOOLS
 
 SHELL_EXEC_TOOLS = {
     "run_command",
@@ -191,7 +205,8 @@ _SAFE_PYTHON_MODULES = {"unittest", "pytest", "py_compile", "json.tool"}
 _FIND_DANGEROUS_FLAGS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
 _GIT_READONLY_SUBCMDS = {"status", "diff", "log", "show", "branch", "rev-parse"}
 _GIT_BRANCH_MUTATE_FLAGS = {"-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"}
-_SAFE_READONLY_CMDS = {"ls", "pwd", "pytest", "unittest", "rg", "grep", "head", "tail", "wc", "cat", "jq"}
+_SAFE_READONLY_CMDS = {"ls", "pwd", "pytest", "unittest", "grep", "head", "tail", "wc", "cat", "jq"}
+_RG_EXEC_FLAGS = {"--pre", "--pre-glob"}
 
 
 def compute_card_fingerprint(card_title: str, card_body: str = "") -> str:
@@ -217,6 +232,13 @@ def _is_safe_single_command(seg: str) -> bool:
 
     if cmd in _SAFE_READONLY_CMDS:
         return True
+
+    if cmd == "rg":
+        # 严格禁止 ripgrep --pre / --pre-glob 外部预处理器命令执行
+        return not any(
+            a in _RG_EXEC_FLAGS or a.startswith("--pre=") or a.startswith("--pre-glob=")
+            for a in args
+        )
 
     if cmd in ("python", "python3"):
         if not args:
@@ -271,7 +293,8 @@ def _is_safe_single_command(seg: str) -> bool:
         return "-n" in args and not any(a == "-i" or a.startswith("-i") for a in args)
 
     if cmd == "bash":
-        return bool(args) and args[0] == "-n"
+        # 严格仅允许 `bash -n <script>...`，禁止 +n / -c / +o 等额外标志绕过 noexec
+        return len(args) >= 2 and args[0] == "-n" and all(not a.startswith(("-", "+")) for a in args[1:])
 
     return False
 
@@ -333,11 +356,11 @@ def _extract_candidate_paths(
     for kr in known_roots or []:
         if kr:
             candidate_roots.append(os.path.expanduser(kr).rstrip("/"))
-    # 优先匹配更长根目录，避免前缀冲突
+    # 优先匹配更长根目录，增加结束边界断言防止兄弟目录（如 project-secret/）被误剥离前缀
     for root_raw in sorted(set(candidate_roots), key=len, reverse=True):
         if " " not in root_raw:
             continue
-        pat = re.escape(root_raw) + r"(?:/[^\s\"'`<>|;&,\r\n]*)?"
+        pat = re.escape(root_raw) + r'(?:/[^\s"\'`<>|;&,\r\n]*)?(?=[\s"\'`<>|;&,\r\n]|$)'
         for m in re.finditer(pat, residual):
             _add(m.group(0))
         residual = re.sub(pat, " ", residual)
@@ -352,21 +375,37 @@ def _extract_candidate_paths(
         elif ".." in item.split("/"):
             _add(os.path.join(base, item))
 
-    # 3. 逐空白 token 提取绝对路径、~/ 路径、单字符 / 与 ~、含 .. 的相对穿越路径及工作区内指向外部的真实软链路径
+    # 3. 收集字面空白切分 token 以及经 shlex.split 还原引号/反斜杠后的命令行参数
+    raw_tokens: List[str] = list(re.split(r'[\s,;"\'`<>|;&]+', residual))
+    for line in residual.splitlines():
+        try:
+            for sh_tok in shlex.split(line):
+                raw_tokens.append(sh_tok)
+        except ValueError:
+            pass
+
     base_exists = bool(workspace_root and os.path.isdir(base))
-    for raw_tok in re.split(r'[\s,;"\'`<>|;&]+', residual):
-        tok = raw_tok.strip("()[]{}<>\"'`,;")
+
+    def _inspect_token(tok: str) -> None:
         if not tok or (len(tok) <= 1 and tok not in ("/", "~")):
-            continue
+            return
         if "://" in tok:
-            continue
-        # 剥离常见 --flag=path 前缀
-        if tok.startswith("-") and "=" in tok:
-            tok = tok.split("=", 1)[1]
+            return
+        # 剥离常见键值对（如 path=/etc/hosts、--dir=../other）及 @path / POSIX 短参粘连（-f/etc/hosts）
+        if "=" in tok:
+            rhs = tok.split("=", 1)[1].strip()
+            if rhs:
+                _inspect_token(rhs)
+            if tok.startswith("-"):
+                return
         if tok.startswith("@"):
             tok = tok[1:]
-        if not tok:
-            continue
+        m_short = re.match(r"^-[A-Za-z]((?:/|~|\.\.?/).+)$", tok)
+        if m_short:
+            _inspect_token(m_short.group(1))
+            return
+        if not tok or (len(tok) <= 1 and tok not in ("/", "~")):
+            return
 
         if tok.startswith("~"):
             _add(os.path.expanduser(tok))
@@ -378,6 +417,15 @@ def _extract_candidate_paths(
             rel_candidate = os.path.join(base, tok)
             if os.path.islink(rel_candidate) or os.path.lexists(rel_candidate):
                 _add(_normalize_path(rel_candidate))
+            elif "/" in tok:
+                # 即使目标文件尚未创建，Path.resolve(strict=False) 仍可解开已存在的父级目录软链
+                resolved_rel = _normalize_path(rel_candidate)
+                if not _path_is_under(resolved_rel, base):
+                    _add(resolved_rel)
+
+    for raw_tok in raw_tokens:
+        cleaned = raw_tok.strip("()[]{}<>\"'`,;")
+        _inspect_token(cleaned)
 
     return resolved
 
@@ -406,6 +454,8 @@ def audit_confirmation_card(
     allowed_roots: Optional[List[str]] = None,
     settings: Optional[Dict[str, Any]] = None,
     body_truncated: bool = False,
+    writable: bool = True,
+    write_allowed_roots: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     title = (card_title or "").strip()
     body = (card_body or "").strip()
@@ -535,6 +585,25 @@ def audit_confirmation_card(
     tool_match = re.search(r'[“「『"]([^”」』"\r\n]+)[”」』"]', title)
     tool_name = tool_match.group(1).strip().lower() if tool_match else ""
     if tool_name in SAFE_WORKSPACE_TOOLS:
+        # 路径敏感的文件读写/列目录工具禁止在空正文下盲批放行
+        if tool_name in PATH_SENSITIVE_TOOLS and not body:
+            return {
+                "decision": "needs_human",
+                "risk_level": "medium",
+                "reason": f"文件操作工具 {tool_name} 确认卡片正文为空，无法核验目标路径，拒绝盲批",
+                "matched_rule": f"missing_target_body:{tool_name}",
+            }
+        # 只读模式下禁止对主仓库自动放行写工具（仅当显式给出 write_allowed_roots 且目标路径明确落入其中时放行，如 result.md）
+        if tool_name in WRITE_WORKSPACE_TOOLS and not writable:
+            w_roots = [r for r in (write_allowed_roots or []) if r]
+            abs_targets = [p for p in extracted_paths if p.startswith("/") and p not in SAFE_INTERPRETERS]
+            if not w_roots or not abs_targets or not all(any(_path_is_under(p, wr) for wr in w_roots) for p in abs_targets):
+                return {
+                    "decision": "needs_human",
+                    "risk_level": "high",
+                    "reason": f"只读任务模式（writable=false）禁止自动放行写文件工具 {tool_name} 修改授权结果目录外的文件",
+                    "matched_rule": f"readonly_write_blocked:{tool_name}",
+                }
         return {
             "decision": "allow",
             "risk_level": "low",

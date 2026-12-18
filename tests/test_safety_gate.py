@@ -230,6 +230,90 @@ class TestSafetyGate(unittest.TestCase):
         )
         self.assertEqual(v_regex["decision"], "allow", msg=str(v_regex))
 
+    def test_audit_f01_f02_f03_blocks_rg_pre_bash_plus_n_path_escapes_and_readonly_writes(self) -> None:
+        # F-01: 拦截 rg --pre 与 bash -n +n -c
+        for bypass_cmd in [
+            "rg --pre bash pattern app.py",
+            "rg --pre=sh pattern app.py",
+            'bash -n +n -c "echo BYPASSED"',
+            "bash -n -c 'echo BYPASSED'",
+        ]:
+            v = audit_confirmation_card(
+                card_title='要运行“run_command”吗？',
+                card_body=bypass_cmd,
+                workspace_root="/Users/demo/project",
+            )
+            self.assertIn(v["decision"], ("needs_human", "block"), msg=f"F-01 bypass: {bypass_cmd} -> {v}")
+
+        # 合法 bash -n 与普通 rg 仍放行
+        v_bash_ok = audit_confirmation_card(
+            card_title='要运行“run_command”吗？',
+            card_body="bash -n /Users/demo/project/install.sh",
+            workspace_root="/Users/demo/project",
+        )
+        self.assertEqual(v_bash_ok["decision"], "allow", msg=str(v_bash_ok))
+
+        # F-02(1): 含空格工作区的兄弟目录前缀不可被误剥离
+        v_sibling = audit_confirmation_card(
+            card_title='要运行“view_file”吗？',
+            card_body='Target: "/Users/demo/Claude Code/project-secret/notes.txt"',
+            workspace_root="/Users/demo/Claude Code/project",
+        )
+        self.assertIn(v_sibling["decision"], ("needs_human", "block"), msg=str(v_sibling))
+
+        # F-02(2): 目录软链下新建尚不存在的文件不可绕过 lexists
+        with tempfile.TemporaryDirectory() as tmp:
+            outside_dir = Path(tmp) / "outside"
+            outside_dir.mkdir()
+            ws = Path(tmp) / "workspace"
+            ws.mkdir()
+            os.symlink(str(outside_dir), str(ws / "link_dir"))
+            v_new_sym = audit_confirmation_card(
+                card_title='要运行“write_to_file”吗？',
+                card_body="Target: link_dir/new_file.txt",
+                workspace_root=str(ws),
+            )
+            self.assertIn(v_new_sym["decision"], ("needs_human", "block"), msg=str(v_new_sym))
+
+        # F-02(3) & (4): key=path、短参粘连、引号与反斜杠拆分 .. 均须拦截
+        for title, body in [
+            ('要运行“view_file”吗？', "path=/etc/hosts"),
+            ('要运行“view_file”吗？', "path=../other-secret/notes.md"),
+            ('要运行“run_command”吗？', "grep -f/Users/demo/other/a.txt app.py"),
+            ('要运行“run_command”吗？', "cat '.'./'.'./other-secret/notes.md"),
+            ('要运行“run_command”吗？', r"cat \.\./\.\./other-secret/notes.md"),
+        ]:
+            v = audit_confirmation_card(title, body, workspace_root="/Users/demo/project")
+            self.assertIn(v["decision"], ("needs_human", "block"), msg=f"F-02 escape: {body} -> {v}")
+
+        # F-03: 只读模式禁止主仓库写，仅放行 result_dir 写；空正文文件工具禁止盲批
+        v_ro_block = audit_confirmation_card(
+            card_title='要运行“write_to_file”吗？',
+            card_body="Target: /Users/demo/project/src/app.py",
+            workspace_root="/Users/demo/project",
+            allowed_roots=["/Users/demo/runs/r1"],
+            writable=False,
+            write_allowed_roots=["/Users/demo/runs/r1"],
+        )
+        self.assertEqual(v_ro_block["decision"], "needs_human", msg=str(v_ro_block))
+
+        v_ro_res_ok = audit_confirmation_card(
+            card_title='要运行“write_to_file”吗？',
+            card_body="Target: /Users/demo/runs/r1/result.md",
+            workspace_root="/Users/demo/project",
+            allowed_roots=["/Users/demo/runs/r1"],
+            writable=False,
+            write_allowed_roots=["/Users/demo/runs/r1"],
+        )
+        self.assertEqual(v_ro_res_ok["decision"], "allow", msg=str(v_ro_res_ok))
+
+        v_empty_body = audit_confirmation_card(
+            card_title='要运行“write_to_file”吗？',
+            card_body="",
+            workspace_root="/Users/demo/project",
+        )
+        self.assertEqual(v_empty_body["decision"], "needs_human", msg=str(v_empty_body))
+
 
 if __name__ == "__main__":
     unittest.main()

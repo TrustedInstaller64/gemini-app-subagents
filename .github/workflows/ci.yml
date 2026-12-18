@@ -54,6 +54,8 @@ jobs:
           bash -n install.sh uninstall.sh scripts/setup.sh scripts/doctor.sh
           bash install.sh --dry-run
           bash uninstall.sh --dry-run
+          ! bash install.sh --prefix "$HOME" --dry-run
+          ! bash install.sh --prefix "$HOME/.gemini/config/plugins" --dry-run
           ! bash uninstall.sh --prefix "$HOME" --dry-run
           ! bash uninstall.sh --prefix / --dry-run
 

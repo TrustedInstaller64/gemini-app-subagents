@@ -274,6 +274,17 @@ def main() -> int:
             res["registered"] = reg
         return _emit(res)
 
+    def _dispatch_via_detached(kind: str, payload: Dict[str, Any], wait_seconds: float, background: bool) -> int:
+        init_state = _spawn_detached_worker(orch, kind, payload)
+        if background or wait_seconds <= 0:
+            return _emit(init_state)
+        # CLI 显式等待上限不受 MCP 165s 截断；超时后返回 running 且后台 _bg-worker 保持存活直至落盘
+        orch.settings["mcp_wait_seconds_max"] = max(
+            float(wait_seconds),
+            float(orch.settings.get("mcp_wait_seconds_max", 165)),
+        )
+        return _emit(orch.get_run_status(init_state["run_id"], wait_seconds=float(wait_seconds)))
+
     if args.cmd == "dispatch":
         prompt = _read_text_arg(args.prompt, args.prompt_file)
         if not prompt.strip():
@@ -281,36 +292,20 @@ def main() -> int:
         guard = check_recursion_guard(prompt=prompt, settings=orch.settings)
         if not guard["ok"]:
             return _emit(guard)
-        if args.background:
-            return _emit(
-                _spawn_detached_worker(
-                    orch,
-                    "single",
-                    {
-                        "prompt": prompt,
-                        "role": args.role,
-                        "task_type": args.task_type,
-                        "mode": args.mode,
-                        "model": args.model,
-                        "dir": args.dir,
-                        "writable": args.writable,
-                        "timeout_min": args.timeout_min,
-                    },
-                )
-            )
-        return _emit(
-            orch.spawn_subagent(
-                prompt=prompt,
-                role=args.role,
-                task_type=args.task_type,
-                mode=args.mode,
-                model=args.model,
-                dir_path=args.dir,
-                writable=args.writable,
-                timeout_min=args.timeout_min,
-                wait_seconds=args.wait_seconds,
-                background=False,
-            )
+        return _dispatch_via_detached(
+            "single",
+            {
+                "prompt": prompt,
+                "role": args.role,
+                "task_type": args.task_type,
+                "mode": args.mode,
+                "model": args.model,
+                "dir": args.dir,
+                "writable": args.writable,
+                "timeout_min": args.timeout_min,
+            },
+            wait_seconds=args.wait_seconds,
+            background=args.background,
         )
 
     if args.cmd == "parallel":
@@ -323,21 +318,11 @@ def main() -> int:
             guard = check_recursion_guard(prompt=str(t.get("prompt") or ""), settings=orch.settings)
             if not guard["ok"]:
                 return _emit(guard)
-        if args.background:
-            return _emit(
-                _spawn_detached_worker(
-                    orch,
-                    "parallel",
-                    {"tasks": tasks, "max_concurrency": args.max_concurrency},
-                )
-            )
-        return _emit(
-            orch.spawn_parallel(
-                tasks=tasks,
-                max_concurrency=args.max_concurrency,
-                wait_seconds=args.wait_seconds,
-                background=False,
-            )
+        return _dispatch_via_detached(
+            "parallel",
+            {"tasks": tasks, "max_concurrency": args.max_concurrency},
+            wait_seconds=args.wait_seconds,
+            background=args.background,
         )
 
     if args.cmd == "code-pair":
@@ -349,28 +334,16 @@ def main() -> int:
         guard = check_recursion_guard(prompt=prompt, settings=orch.settings)
         if not guard["ok"]:
             return _emit(guard)
-        if args.background:
-            return _emit(
-                _spawn_detached_worker(
-                    orch,
-                    "code_pair",
-                    {
-                        "prompt": prompt,
-                        "dir": args.dir,
-                        "writable": not args.readonly,
-                        "timeout_min": args.timeout_min,
-                    },
-                )
-            )
-        return _emit(
-            orch.spawn_code_pair(
-                prompt=prompt,
-                dir_path=args.dir,
-                writable=not args.readonly,
-                timeout_min=args.timeout_min,
-                wait_seconds=args.wait_seconds,
-                background=False,
-            )
+        return _dispatch_via_detached(
+            "code_pair",
+            {
+                "prompt": prompt,
+                "dir": args.dir,
+                "writable": not args.readonly,
+                "timeout_min": args.timeout_min,
+            },
+            wait_seconds=args.wait_seconds,
+            background=args.background,
         )
 
     if args.cmd == "review-cluster":
@@ -381,23 +354,11 @@ def main() -> int:
         if not guard["ok"]:
             return _emit(guard)
         persp = [x.strip() for x in args.perspectives.split(",") if x.strip()] if args.perspectives else None
-        if args.background:
-            return _emit(
-                _spawn_detached_worker(
-                    orch,
-                    "review_cluster",
-                    {"target": target, "dir": args.dir, "perspectives": persp, "mode": args.mode},
-                )
-            )
-        return _emit(
-            orch.spawn_review_cluster(
-                target=target,
-                dir_path=args.dir,
-                perspectives=persp,
-                mode=args.mode,
-                wait_seconds=args.wait_seconds,
-                background=False,
-            )
+        return _dispatch_via_detached(
+            "review_cluster",
+            {"target": target, "dir": args.dir, "perspectives": persp, "mode": args.mode},
+            wait_seconds=args.wait_seconds,
+            background=args.background,
         )
 
     if args.cmd == "status":

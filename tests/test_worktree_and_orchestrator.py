@@ -576,6 +576,85 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
                 self.assertEqual(res["agents"][0]["safety_block"]["matched_rule"], "outside_workspace")
                 self.assertEqual(backend.approved_cards, [])
 
+    def test_audit_f04_cli_non_background_timeout_keeps_worker_alive_until_done(self) -> None:
+        cli_bin = str(PLUGIN_ROOT / "bin" / "gemini-subagent")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_ax = Path(tmp) / "fake_slow_ax.py"
+            fake_ax.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, time\n"
+                "time.sleep(1.4)\n"
+                "print(json.dumps({'ok': True, 'code': 0, 'model_actual': 'Hydrogen', 'response': 'SURVIVED_AFTER_CLI_WAIT'}))\n",
+                encoding="utf-8",
+            )
+            fake_ax.chmod(fake_ax.stat().st_mode | stat.S_IEXEC)
+
+            env = dict(os.environ)
+            env["GEMINI_SUBAGENT_STATE_DIR"] = tmp
+            env["GEMINI_SUBAGENT_AX_BIN"] = str(fake_ax)
+
+            # 非 --background 模式但 --wait-seconds=1 小于 1.4s 耗时：应平滑返回 running 且后台进程继续完成
+            cp = subprocess.run(
+                [sys.executable, cli_bin, "dispatch", "--task-type", "writing", "--mode", "chat", "--prompt", "润色", "--wait-seconds", "1"],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+            first_data = json.loads(cp.stdout)
+            self.assertEqual(first_data["status"], "running")
+            run_id = first_data["run_id"]
+
+            cp2 = subprocess.run(
+                [sys.executable, cli_bin, "status", "--run-id", run_id, "--wait-seconds", "5"],
+                text=True,
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+            final_data = json.loads(cp2.stdout)
+            self.assertEqual(final_data["status"], "completed", msg=str(final_data))
+            self.assertEqual(final_data["agents"][0]["result"], "SURVIVED_AFTER_CLI_WAIT")
+
+    def test_audit_f06_successful_response_discussing_quota_not_misclassified_and_task_rate_limit_handled(self) -> None:
+        class QuotaMentionBackend(MockAxBackend):
+            def run_temp_chat(self, prompt_file: str, model_candidates: List[str], timeout_sec: float, close_window: bool = True) -> Dict[str, Any]:
+                return {
+                    "ok": True,
+                    "code": 0,
+                    "model_actual": "Carbon High",
+                    "response": "分析结论：当客户端命中 over quota 或 已达到用量限额 时应停止重试。",
+                }
+
+            def dispatch_task_slot(self, conv_id: str, mount_dir: str, prompt_file: str, model_candidates: List[str]) -> Dict[str, Any]:
+                return {"ok": True, "code": 0, "model_actual": "Neon"}
+
+            def poll_task_slot(self, conv_id: str, approve_verified_card: bool = False, expected_card_sha256: str = "") -> Dict[str, Any]:
+                return {
+                    "ok": True,
+                    "conv_found": True,
+                    "in_progress": False,
+                    "needs_attention": False,
+                    "rate_limited": True,
+                    "last_assistant_text": "Too many requests",
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = QuotaMentionBackend()
+            orch = SubagentOrchestrator(settings=self._make_settings(tmp), backend=backend, sleep_fn=lambda _: None)
+            r_chat = orch.spawn_subagent(prompt="分析配额机制", task_type="deep-research", mode="chat", wait_seconds=10)
+            self.assertTrue(r_chat["ok"], msg=str(r_chat))
+            self.assertEqual(r_chat["agents"][0]["status"], "completed")
+            self.assertIn("over quota", r_chat["agents"][0]["result"])
+
+            mount_root = Path(tmp) / "workspace"
+            mount_root.mkdir()
+            orch.register_pool_slots(str(mount_root), ["sidebar.conversation.slot-0"])
+            r_task = orch.spawn_subagent(prompt="检查仓库", mode="task", dir_path=str(mount_root), writable=False, wait_seconds=10)
+            self.assertFalse(r_task["ok"], msg=str(r_task))
+            self.assertEqual(r_task["agents"][0]["status"], "failed")
+            self.assertTrue(r_task["agents"][0].get("rate_limited"))
+
 
 if __name__ == "__main__":
     unittest.main()

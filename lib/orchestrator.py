@@ -224,9 +224,10 @@ def build_subagent_prompt(
 class SubprocessAxBackend:
     """生产后端：调用本机编译的原生 Swift AXUIElement 助手 `bin/gemini-ax-subagent`。"""
 
-    def __init__(self, ax_bin: Optional[Path] = None) -> None:
+    def __init__(self, ax_bin: Optional[Path] = None, state_dir: Optional[Path] = None) -> None:
         env_bin = os.environ.get("GEMINI_SUBAGENT_AX_BIN", "").strip()
         self.ax_bin = Path(env_bin) if env_bin else (Path(ax_bin) if ax_bin else DEFAULT_AX_BIN)
+        self.state_dir = Path(state_dir).resolve() if state_dir is not None else None
 
     def _exec(self, args: List[str], timeout_sec: float = 120.0) -> Dict[str, Any]:
         if not self.ax_bin.is_file():
@@ -236,11 +237,15 @@ class SubprocessAxBackend:
                 "error": f"原生 Swift 助手未找到: {self.ax_bin}（请先运行 bash install.sh 或 scripts/setup.sh 编译）",
             }
         try:
+            env = dict(os.environ)
+            if self.state_dir is not None:
+                env["GEMINI_SUBAGENT_STATE_DIR"] = str(self.state_dir)
             cp = subprocess.run(
                 [str(self.ax_bin), *args],
                 text=True,
                 capture_output=True,
                 timeout=timeout_sec,
+                env=env,
             )
         except subprocess.TimeoutExpired:
             return {"ok": False, "code": 124, "error": f"AX 助手执行超时（>{timeout_sec}s）"}
@@ -337,9 +342,9 @@ class SubagentOrchestrator:
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.settings = settings if isinstance(settings, dict) else load_settings()
-        self.backend = backend if backend is not None else SubprocessAxBackend()
         self.sleep_fn = sleep_fn
         self.state_dir = resolve_state_dir(self.settings)
+        self.backend = backend if backend is not None else SubprocessAxBackend(state_dir=self.state_dir)
         self.max_concurrency = max(1, min(6, int(self.settings.get("max_concurrency", 6))))
         self._mem_lock = threading.Lock()
         self._active_runs: Dict[str, Dict[str, Any]] = {}
@@ -603,14 +608,15 @@ class SubagentOrchestrator:
         attempt = 0
         while True:
             res = fn()
-            err_blob = f"{res.get('error', '')}\n{res.get('response', '')}"
-            if _is_quota_exhausted(err_blob):
+            err_only = str(res.get("error") or "")
+            # 仅对明确标记或失败报错判断配额/限流，绝不扫描 ok=True 的正常回答正文防误杀
+            if res.get("quota_exhausted") or (not res.get("ok") and _is_quota_exhausted(err_only)):
                 res["ok"] = False
                 res["rate_limited"] = False
                 res["quota_exhausted"] = True
                 return res
 
-            hit_rl = bool(res.get("rate_limited")) or (not res.get("ok") and _is_rate_limited(err_blob))
+            hit_rl = bool(res.get("rate_limited")) or (not res.get("ok") and _is_rate_limited(err_only))
             if not hit_rl:
                 res["retry_count"] = attempt
                 return res
@@ -861,9 +867,15 @@ class SubagentOrchestrator:
                     record["error"] = f"任务槽位 {conv_id} 在侧边栏中已丢失，提前终止轮询"
                     break
 
-                if poll_res.get("quota_exhausted") or _is_quota_exhausted(str(poll_res.get("body_text", ""))):
+                if poll_res.get("quota_exhausted"):
                     record["status"] = "quota_exhausted"
                     record["error"] = "Gemini App 已触发用量限额横幅"
+                    break
+
+                if poll_res.get("rate_limited"):
+                    record["status"] = "failed"
+                    record["rate_limited"] = True
+                    record["error"] = "Gemini App 任务槽位触发短时间限流（Too many requests）"
                     break
 
                 if poll_res.get("in_progress") or poll_res.get("needs_attention"):
@@ -887,6 +899,8 @@ class SubagentOrchestrator:
                         allowed_roots=card_allowed_roots,
                         settings=self.settings,
                         body_truncated=card_truncated,
+                        writable=writable,
+                        write_allowed_roots=[str(result_dir)] if not writable else None,
                     )
                     safety_events.append(
                         {

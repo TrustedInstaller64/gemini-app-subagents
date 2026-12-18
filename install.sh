@@ -41,6 +41,23 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+is_dangerous_path() {
+  local p="$1"
+  local norm="${p%/}"
+  [[ -z "$norm" ]] && return 0
+  case "$norm" in
+    "/"|"$HOME"|"/Users"|"/Applications"|"/System"|"/Library"|"/usr"|"/bin"|"/sbin"|"/etc"|"/var"|"/tmp"|"/private/tmp"|"$HOME/.gemini"|"$HOME/.gemini/config"|"$HOME/.gemini/config/plugins")
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+if is_dangerous_path "$TARGET_DIR"; then
+  echo "错误：拒绝安装至受保护、顶层或插件父级容器目录（防止 rsync --delete 误删其他文件）: $TARGET_DIR" >&2
+  exit 2
+fi
+
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] 源仓库: $REPO_DIR"
   echo "[dry-run] 目标目录: $TARGET_DIR"
@@ -48,9 +65,29 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
-mkdir -p "$TARGET_DIR"
 REPO_REAL="$(cd "$REPO_DIR" && pwd -P)"
-TARGET_REAL="$(cd "$TARGET_DIR" && pwd -P)"
+if [[ -d "$TARGET_DIR" ]]; then
+  TARGET_REAL="$(cd "$TARGET_DIR" && pwd -P)"
+  if is_dangerous_path "$TARGET_REAL"; then
+    echo "错误：规范化后的安装目标目录受保护，拒绝执行: $TARGET_REAL" >&2
+    exit 2
+  fi
+  if [[ "$TARGET_REAL" != "$REPO_REAL" ]]; then
+    if [[ "$TARGET_REAL" == "$REPO_REAL/"* || "$REPO_REAL" == "$TARGET_REAL/"* ]]; then
+      echo "错误：目标目录不得位于源仓库内部或作为源仓库父目录: $TARGET_REAL" >&2
+      exit 2
+    fi
+    if [[ -n "$(find "$TARGET_REAL" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
+      if [[ ! -f "$TARGET_REAL/plugin.json" ]] || ! grep -q '"name"[[:space:]]*:[[:space:]]*"gemini-app-subagents"' "$TARGET_REAL/plugin.json"; then
+        echo "错误：目标目录非空且不含 gemini-app-subagents/plugin.json，为避免 rsync --delete 误删无关文件已中止，请指定独立子目录: $TARGET_REAL" >&2
+        exit 2
+      fi
+    fi
+  fi
+else
+  mkdir -p "$TARGET_DIR"
+  TARGET_REAL="$(cd "$TARGET_DIR" && pwd -P)"
+fi
 
 if [[ "$REPO_REAL" != "$TARGET_REAL" ]]; then
   echo "📦 正在同步源码至 $TARGET_REAL ..."
