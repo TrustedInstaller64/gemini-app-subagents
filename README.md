@@ -103,7 +103,7 @@ cd gemini-app-subagents
 bash install.sh
 ```
 
-`install.sh` 会同步源码至 `~/.gemini/config/plugins/gemini-app-subagents`，在本机以 `swiftc -O -warnings-as-errors` 编译 `bin/gemini-ax-subagent`（避免 Gatekeeper 拦截），创建 `~/.local/bin/gemini-subagent` 软链，生成供 `Gemini.app` 导入的本地 MCP JSON 与 `.skill` 技能包，并自动运行端到端体检 `scripts/doctor.sh`。
+`install.sh` 会同步源码至 `~/.gemini/config/plugins/gemini-app-subagents`，在本机以 `swiftc -O -warnings-as-errors` 编译 `bin/gemini-ax-subagent`（避免 Gatekeeper 拦截），创建 `~/.local/bin/gemini-subagent` 软链，打印已填入你本机真实绝对路径的本地 MCP 启动命令，生成 `.skill` 技能包与备份 JSON，并自动运行端到端体检 `scripts/doctor.sh`。
 
 ### 2. 授予 macOS 辅助功能权限（仅需一次）
 
@@ -111,11 +111,19 @@ bash install.sh
 - `~/.gemini/config/plugins/gemini-app-subagents/bin/gemini-ax-subagent`
 - 发起调用的终端或宿主应用（如 `Gemini.app` / `Terminal.app`）
 
-### 3. 在 `Gemini.app` 中导入 MCP 与技能（2 步）
+### 3. 在 `Gemini.app` 中连接本地 MCP 与导入技能（2 步）
 
-1. **挂载本地 Custom MCP（同时赋能聊天模式 `@gemini-subagents` 与任务模式）**
-   - 打开 `Gemini.app` → **设置 → 自定义应用 / 关联的应用 → 添加自定义应用 → 本地 MCP → 导入 JSON 配置**
-   - 选择安装脚本生成的 `~/.gemini/config/plugins/gemini-app-subagents/gemini-app-bundle/gemini-local-mcp.json`（沙盒模式选「完整访问权限 / Full Access」；模板参考 [gemini-local-mcp.example.json](./gemini-app-bundle/gemini-local-mcp.example.json)）。
+1. **连接本地 MCP（同时赋能聊天模式 `@gemini-subagents` 与任务模式）**
+   - 打开 `Gemini.app` → **设置 → 关联的应用 / 自定义应用 → 连接到 MCP 服务器 → 本地 MCP**，依次填写（`bash install.sh` 结束时也会直接在终端输出替换好本机绝对路径的可复制文案）：
+     - **名称**：`gemini-subagents`
+     - **说明**：`Gemini.app 内部自派生多路隔离上下文子代理引擎（聊天与任务模式通用，100% 消耗 Gemini App 订阅额度）`
+     - **命令**（请将 `YOUR_USERNAME` 替换为你的 macOS 用户名，**不要使用 `~`**）：
+       ```text
+       /usr/bin/python3 /Users/YOUR_USERNAME/.gemini/config/plugins/gemini-app-subagents/bin/gemini-subagent-mcp
+       ```
+       *（如需填写无空格单文件路径，也可直接填可执行脚本绝对路径 `/Users/YOUR_USERNAME/.gemini/config/plugins/gemini-app-subagents/bin/gemini-subagent-mcp`）*
+     - 勾选 **授予完整文件访问权限** → 点击 **继续**。
+   - *提示*：也可切换到 `Gemini.app` **任务模式**，直接让内置 `start_mcp_server` 工具帮你自动注册并持久化该本地 MCP；如同时需要 JSON 参考模板可查看 [gemini-local-mcp.example.json](./gemini-app-bundle/gemini-local-mcp.example.json)。
 2. **导入专属编排技能包**
    - 打开 `Gemini.app` → **技能（Skills）→ 上传/导入技能**
    - 选择 `~/.gemini/config/plugins/gemini-app-subagents/gemini-app-bundle/gemini-subagent-orchestrator.skill`。

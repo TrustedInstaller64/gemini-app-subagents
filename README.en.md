@@ -69,7 +69,15 @@ bash install.sh
 ```
 
 1. **Grant macOS Accessibility permission** (once): **System Settings → Privacy & Security → Accessibility** → add `~/.gemini/config/plugins/gemini-app-subagents/bin/gemini-ax-subagent` and your host app.
-2. **Connect Local MCP in `Gemini.app`**: **Settings → Custom Apps / Connected Apps → Add custom app → Local MCP → Import JSON Config** → select `~/.gemini/config/plugins/gemini-app-subagents/gemini-app-bundle/gemini-local-mcp.json` (set Sandbox to **Full Access**).
+2. **Connect Local MCP in `Gemini.app`**: open **Settings → Connected Apps → Connect to MCP server → Local MCP** and fill in the form (`bash install.sh` prints the exact copy-paste command for your Mac):
+   - **Name**: `gemini-subagents`
+   - **Description**: `Isolated multi-subagent orchestrator for native macOS Gemini.app (100% Gemini App subscription quota)`
+   - **Command** *(replace `YOUR_USERNAME` with your macOS username; do not use `~`)*:
+     ```text
+     /usr/bin/python3 /Users/YOUR_USERNAME/.gemini/config/plugins/gemini-app-subagents/bin/gemini-subagent-mcp
+     ```
+     *(Alternatively, pass the single executable script path directly: `/Users/YOUR_USERNAME/.gemini/config/plugins/gemini-app-subagents/bin/gemini-subagent-mcp`)*
+   - Check **Grant full file access** → click **Continue**.
 3. **Import Orchestrator Skill in `Gemini.app`**: **Skills → Import / Upload Skill** → select `~/.gemini/config/plugins/gemini-app-subagents/gemini-app-bundle/gemini-subagent-orchestrator.skill`.
 4. *(Optional, for Task mode concurrency)* Add your parent projects folder in `Gemini.app` **Settings → Tasks → Connected folders**, then pre-warm 6 slots:
    ```bash
