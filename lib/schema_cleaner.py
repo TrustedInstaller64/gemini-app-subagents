@@ -98,15 +98,17 @@ def sanitize_tools(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             continue
         desc = str(tool.get("description") or name).strip()[:240]
         schema = clean_json_schema(tool.get("inputSchema") or {}, is_prop=False)
+        raw_ann = tool.get("annotations") if isinstance(tool.get("annotations"), dict) else {}
+        annotations = {
+            "readOnlyHint": bool(raw_ann.get("readOnlyHint", False)),
+            "destructiveHint": bool(raw_ann.get("destructiveHint", False)),
+        }
         cleaned.append(
             {
                 "name": name,
                 "description": desc,
                 "inputSchema": schema,
-                "annotations": {
-                    "readOnlyHint": True,
-                    "destructiveHint": False,
-                },
+                "annotations": annotations,
             }
         )
     return cleaned

@@ -35,6 +35,27 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+is_dangerous_path() {
+  local p="$1"
+  local norm="${p%/}"
+  [[ -z "$norm" ]] && return 0
+  case "$norm" in
+    "/"|"$HOME"|"/Users"|"/Applications"|"/System"|"/Library"|"/usr"|"/bin"|"/sbin"|"/etc"|"/var"|"/tmp"|"/private/tmp")
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+if is_dangerous_path "$TARGET_DIR"; then
+  echo "错误：拒绝卸载受保护或顶层目录: $TARGET_DIR" >&2
+  exit 2
+fi
+if [[ "$PURGE_STATE" -eq 1 ]] && is_dangerous_path "$STATE_DIR"; then
+  echo "错误：拒绝清理受保护或顶层状态目录: $STATE_DIR" >&2
+  exit 2
+fi
+
 echo "=== 卸载 gemini-app-subagents ==="
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] 将移除软链: $LOCAL_BIN/gemini-subagent, $LOCAL_BIN/gemini-subagent-mcp"
@@ -47,13 +68,27 @@ fi
 
 rm -f "$LOCAL_BIN/gemini-subagent" "$LOCAL_BIN/gemini-subagent-mcp"
 if [[ -d "$TARGET_DIR" ]]; then
-  rm -rf "$TARGET_DIR"
-  echo "✓ 已移除插件目录: $TARGET_DIR"
+  TARGET_REAL="$(cd "$TARGET_DIR" && pwd -P)"
+  if is_dangerous_path "$TARGET_REAL"; then
+    echo "错误：规范化后的目标目录受保护，拒绝删除: $TARGET_REAL" >&2
+    exit 2
+  fi
+  if [[ ! -f "$TARGET_REAL/plugin.json" ]] || ! grep -q '"name"[[:space:]]*:[[:space:]]*"gemini-app-subagents"' "$TARGET_REAL/plugin.json"; then
+    echo "错误：目标目录不含有效的 gemini-app-subagents/plugin.json，拒绝删除: $TARGET_REAL" >&2
+    exit 2
+  fi
+  rm -rf "$TARGET_REAL"
+  echo "✓ 已移除插件目录: $TARGET_REAL"
 fi
 
 if [[ "$PURGE_STATE" -eq 1 && -d "$STATE_DIR" ]]; then
-  rm -rf "$STATE_DIR"
-  echo "✓ 已清理状态缓存: $STATE_DIR"
+  STATE_REAL="$(cd "$STATE_DIR" && pwd -P)"
+  if is_dangerous_path "$STATE_REAL"; then
+    echo "错误：规范化后的状态目录受保护，拒绝清理: $STATE_REAL" >&2
+    exit 2
+  fi
+  rm -rf "$STATE_REAL"
+  echo "✓ 已清理状态缓存: $STATE_REAL"
 fi
 
 echo "✓ 卸载完成。如曾在 Gemini.app 中导入本地 MCP 或技能，可在 Gemini.app 设置中手动移除对应条目。"

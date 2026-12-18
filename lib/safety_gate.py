@@ -9,8 +9,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import shlex
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -177,43 +179,124 @@ SAFE_INTERPRETERS = {
     "/bin/sh",
 }
 
-_INTERPRETER_PREFIX_MAP = {
-    "/usr/bin/python3 ": "python3 ",
-    "/usr/bin/git ": "git ",
-    "/usr/bin/swiftc ": "swiftc ",
+_INTERPRETER_BIN_MAP = {
+    "/usr/bin/python3": "python3",
+    "/usr/bin/python": "python",
+    "/usr/bin/git": "git",
+    "/usr/bin/swiftc": "swiftc",
+    "/bin/bash": "bash",
 }
 
+_SAFE_PYTHON_MODULES = {"unittest", "pytest", "py_compile", "json.tool"}
+_FIND_DANGEROUS_FLAGS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
+_GIT_READONLY_SUBCMDS = {"status", "diff", "log", "show", "branch", "rev-parse"}
+_GIT_BRANCH_MUTATE_FLAGS = {"-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"}
+_SAFE_READONLY_CMDS = {"ls", "pwd", "pytest", "unittest", "rg", "grep", "head", "tail", "wc", "cat", "jq"}
 
-def _is_safe_dev_command_body(body: str) -> bool:
-    """严格校验命令正文：禁止命令替换/重定向，拆解链式操作符后每一段均须在开发白名单内。"""
-    text = (body or "").strip()
+
+def compute_card_fingerprint(card_title: str, card_body: str = "") -> str:
+    """计算确认卡标题与正文的稳定 SHA-256 指纹，用于点击前防 TOCTOU 复核。"""
+    payload = f"{(card_title or '').strip()}\n---\n{(card_body or '').strip()}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _is_safe_single_command(seg: str) -> bool:
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+
+    cmd_raw = tokens[0]
+    cmd = _INTERPRETER_BIN_MAP.get(cmd_raw, cmd_raw).lower()
+    args = tokens[1:]
+
+    if cmd in NETWORK_OR_EXFIL_COMMANDS:
+        return False
+
+    if cmd in _SAFE_READONLY_CMDS:
+        return True
+
+    if cmd in ("python", "python3"):
+        if not args:
+            return False
+        if args[0] in ("--version", "-V"):
+            return True
+        # 严格禁止 -c / - / --command 等任意内联代码执行
+        for a in args:
+            if a in ("-c", "-", "--command") or a.startswith("-c"):
+                return False
+        if args[0] == "-m":
+            return len(args) >= 2 and args[1] in _SAFE_PYTHON_MODULES
+        # 允许运行本地 .py 脚本文件（不含危险选项）
+        return args[0].endswith(".py") and not args[0].startswith("-")
+
+    if cmd == "find":
+        return not any(a.lower() in _FIND_DANGEROUS_FLAGS for a in args)
+
+    if cmd == "git":
+        if not args:
+            return False
+        sub = args[0].lower()
+        if sub not in _GIT_READONLY_SUBCMDS:
+            return False
+        if sub == "branch" and any(a in _GIT_BRANCH_MUTATE_FLAGS for a in args[1:]):
+            return False
+        return True
+
+    if cmd in ("npm", "pnpm", "yarn"):
+        if not args:
+            return False
+        if args[0] == "test":
+            return True
+        if args[0] == "run" and len(args) >= 2 and args[1] in ("test", "build", "lint"):
+            return True
+        return False
+
+    if cmd == "cargo":
+        return bool(args) and args[0] in ("test", "check", "build")
+
+    if cmd == "go":
+        return bool(args) and args[0] in ("test", "vet", "build")
+
+    if cmd == "swift":
+        return bool(args) and args[0] in ("test", "build")
+
+    if cmd == "swiftc":
+        return bool(args)
+
+    if cmd == "sed":
+        # 仅允许 -n 只读打印，严禁 -i 原地覆写
+        return "-n" in args and not any(a == "-i" or a.startswith("-i") for a in args)
+
+    if cmd == "bash":
+        return bool(args) and args[0] == "-n"
+
+    return False
+
+
+def _is_safe_dev_command_body(body: str, card_title: str = "") -> bool:
+    """严格校验命令正文：禁止单 & / 命令替换 / 重定向，拆解链式操作符并用 shlex 校验每一段。"""
+    raw_lines = [ln.strip() for ln in (body or "").splitlines() if ln.strip()]
+    title_clean = (card_title or "").strip()
+    if title_clean and raw_lines and raw_lines[0] == title_clean:
+        raw_lines = raw_lines[1:]
+    text = "\n".join(raw_lines).strip()
     if not text:
         return False
-    # 拦截命令替换、反引号、进程替换与文件重定向
-    if "$(" in text or "`" in text or "<(" in text or ">(" in text or ">" in text:
+
+    # 拦截命令替换、反引号、进程替换、输入输出重定向及单个后台符 &
+    if "$(" in text or "`" in text or "<(" in text or ">(" in text or ">" in text or "<" in text:
+        return False
+    if re.search(r"(?<!&)&(?!&)", text):
         return False
 
     segments = [seg.strip() for seg in re.split(r"(?:\r?\n|&&|\|\||[;|])", text) if seg.strip()]
     if not segments:
         return False
 
-    for seg in segments:
-        low = seg.lower()
-        for abs_pref, short_pref in _INTERPRETER_PREFIX_MAP.items():
-            if low.startswith(abs_pref):
-                low = short_pref + low[len(abs_pref):]
-                break
-
-        first_tok = low.split(None, 1)[0] if low else ""
-        if first_tok in NETWORK_OR_EXFIL_COMMANDS:
-            return False
-
-        if low in SAFE_DEV_CMD_EXACT:
-            continue
-        if any(low.startswith(pref) for pref in SAFE_DEV_CMD_PREFIXES):
-            continue
-        return False
-    return True
+    return all(_is_safe_single_command(seg) for seg in segments)
 
 
 def _normalize_path(p: str) -> str:
@@ -224,25 +307,83 @@ def _normalize_path(p: str) -> str:
         return os.path.normpath(os.path.abspath(expanded))
 
 
-def _extract_candidate_paths(text: str, workspace_root: str = "") -> List[str]:
-    """提取文本中的绝对路径与含 `..` 的相对穿越路径，并统一规整为规范绝对路径。"""
-    raw_matches = re.findall(
-        r"(?:~|\.\.(?:/\.\.)*|/[A-Za-z0-9._-]+)(?:/[A-Za-z0-9._@+\-\u4e00-\u9fff]+)*",
-        text,
-    )
+def _extract_candidate_paths(
+    text: str,
+    workspace_root: str = "",
+    known_roots: Optional[List[str]] = None,
+) -> List[str]:
+    """提取文本中的绝对路径、波浪号路径、引号路径、含空格授权根路径及完整相对穿越路径。"""
     resolved: List[str] = []
+    seen = set()
     base = _normalize_path(workspace_root) if workspace_root else os.getcwd()
-    for item in raw_matches:
-        if len(item) <= 1:
+
+    def _add(cand: str) -> None:
+        norm = os.path.normpath(cand)
+        if norm not in seen:
+            seen.add(norm)
+            resolved.append(norm)
+
+    # 1. 先捕获含空格的已知授权根目录下的完整路径，并从残留文本中剥离避免被空格截断误判
+    residual = text
+    candidate_roots: List[str] = []
+    if workspace_root:
+        candidate_roots.append(os.path.expanduser(workspace_root).rstrip("/"))
+    for kr in known_roots or []:
+        if kr:
+            candidate_roots.append(os.path.expanduser(kr).rstrip("/"))
+    # 优先匹配更长根目录，避免前缀冲突
+    for root_raw in sorted(set(candidate_roots), key=len, reverse=True):
+        if " " not in root_raw:
             continue
-        if item.startswith(".."):
-            cand = os.path.normpath(os.path.join(base, item))
-        elif item.startswith("~"):
-            cand = os.path.normpath(os.path.expanduser(item))
-        else:
-            cand = os.path.normpath(item)
-        resolved.append(cand)
+        pat = re.escape(root_raw) + r"(?:/[^\s\"'`<>|;&,\r\n]*)?"
+        for m in re.finditer(pat, residual):
+            _add(m.group(0))
+        residual = re.sub(pat, " ", residual)
+
+    # 2. 提取带引号的路径参数（兼容含空格路径）
+    for qm in re.finditer(r'["\']((?:/|~|\.\.?/)[^"\'\r\n]+)["\']', residual):
+        item = qm.group(1).strip()
+        if item.startswith("~"):
+            _add(os.path.expanduser(item))
+        elif item.startswith("/"):
+            _add(item)
+        elif ".." in item.split("/"):
+            _add(os.path.join(base, item))
+
+    # 3. 逐空白 token 提取绝对路径、~/ 路径以及含 .. 的完整相对穿越路径（含 ./../、subdir/../../ 等）
+    for raw_tok in re.split(r'[\s,;"\'`<>|;&]+', residual):
+        tok = raw_tok.strip("()[]{}<>\"'`,;")
+        if not tok or len(tok) <= 1:
+            continue
+        if "://" in tok:
+            continue
+        # 剥离常见 --flag=path 前缀
+        if tok.startswith("-") and "=" in tok:
+            tok = tok.split("=", 1)[1]
+        if tok.startswith("@"):
+            tok = tok[1:]
+        if not tok:
+            continue
+
+        if tok.startswith("~"):
+            _add(os.path.expanduser(tok))
+        elif tok.startswith("/"):
+            _add(tok)
+        elif ".." in tok.split("/"):
+            _add(os.path.join(base, tok))
+
     return resolved
+
+
+def _matches_sensitive_token(text_low: str, tok: str) -> bool:
+    t = (tok or "").strip().lower()
+    if not t:
+        return False
+    # 已携带前导路径边界（/ 或 ~/）的 token 直接子串匹配；否则要求前界为非标识符字符防 tsconfig.json 误撞
+    if t.startswith("/") or t.startswith("~/"):
+        return t in text_low
+    pat = r"(?<![a-z0-9._-])" + re.escape(t)
+    return re.search(pat, text_low) is not None
 
 
 def _path_is_under(candidate: str, root: str) -> bool:
@@ -257,6 +398,7 @@ def audit_confirmation_card(
     workspace_root: str = "",
     allowed_roots: Optional[List[str]] = None,
     settings: Optional[Dict[str, Any]] = None,
+    body_truncated: bool = False,
 ) -> Dict[str, Any]:
     title = (card_title or "").strip()
     body = (card_body or "").strip()
@@ -269,6 +411,14 @@ def audit_confirmation_card(
             "risk_level": "medium",
             "reason": "确认卡片内容为空，拒绝盲目自动点击",
             "matched_rule": "empty_card",
+        }
+
+    if body_truncated:
+        return {
+            "decision": "needs_human",
+            "risk_level": "high",
+            "reason": "确认卡片正文超长被截断，无法完整审计，拒绝自动放行",
+            "matched_rule": "truncated_card_body",
         }
 
     # 1. 网页支付 / 账密 / 身份重验硬阻断
@@ -296,14 +446,20 @@ def audit_confirmation_card(
     sensitive_tokens = list(SENSITIVE_PATH_TOKENS)
     for extra in cfg_gate.get("block_sensitive_paths", []):
         tok = str(extra).strip().lower()
+        if tok == "config.json":
+            tok = ".gemini/config/config.json"
         if tok and tok not in sensitive_tokens:
             sensitive_tokens.append(tok)
 
-    extracted_paths = _extract_candidate_paths(combined, workspace_root=workspace_root)
+    extracted_paths = _extract_candidate_paths(
+        combined,
+        workspace_root=workspace_root,
+        known_roots=allowed_roots,
+    )
     norm_joined_low = combined_low + "\n" + "\n".join(p.lower() for p in extracted_paths)
 
     for tok in sensitive_tokens:
-        if tok in norm_joined_low:
+        if _matches_sensitive_token(norm_joined_low, tok):
             return {
                 "decision": "block",
                 "risk_level": "high",
@@ -341,7 +497,7 @@ def audit_confirmation_card(
             "matched_rule": "auto_approve_disabled",
         }
 
-    # 6. 工作区路径边界核验（所有规范化后的用户/卷路径须落在授权根内）
+    # 6. 工作区路径白名单边界核验（所有提取出的绝对路径均须落在授权根内）
     roots: List[str] = []
     if workspace_root:
         roots.append(workspace_root)
@@ -354,7 +510,7 @@ def audit_confirmation_card(
         for norm_p in extracted_paths:
             if norm_p in SAFE_INTERPRETERS:
                 continue
-            if norm_p.startswith("/Users/") or norm_p.startswith("/Volumes/") or norm_p == "/":
+            if norm_p.startswith("/"):
                 if not any(_path_is_under(norm_p, r) for r in roots):
                     return {
                         "decision": "needs_human",
@@ -377,7 +533,7 @@ def audit_confirmation_card(
     allow_dev_cmds = cfg_gate.get("allow_workspace_dev_commands", True) is not False
 
     if tool_name in SHELL_EXEC_TOOLS:
-        if allow_dev_cmds and _is_safe_dev_command_body(body):
+        if allow_dev_cmds and _is_safe_dev_command_body(body, card_title=title):
             return {
                 "decision": "allow",
                 "risk_level": "low",
@@ -391,7 +547,7 @@ def audit_confirmation_card(
             "matched_rule": f"unverified_exec_tool:{tool_name}",
         }
 
-    if not tool_name and allow_dev_cmds and _is_safe_dev_command_body(body or title):
+    if not tool_name and allow_dev_cmds and _is_safe_dev_command_body(body or title, card_title=title):
         return {
             "decision": "allow",
             "risk_level": "low",

@@ -44,8 +44,10 @@ if [[ "$SKIP_COMPILE" -eq 0 ]]; then
     -o "$PLUGIN_DIR/bin/gemini-ax-subagent"
 fi
 
+if [[ -f "$PLUGIN_DIR/bin/gemini-ax-subagent" ]]; then
+  chmod +x "$PLUGIN_DIR/bin/gemini-ax-subagent"
+fi
 chmod +x \
-  "$PLUGIN_DIR/bin/gemini-ax-subagent" \
   "$PLUGIN_DIR/bin/gemini-subagent" \
   "$PLUGIN_DIR/bin/gemini-subagent-mcp" \
   "$PLUGIN_DIR/scripts/setup.sh" \
@@ -65,19 +67,22 @@ else
   PY_BIN="$(command -v python3)"
 fi
 
-cat > "$BUNDLE_DIR/gemini-local-mcp.json" <<EOF
-{
-  "mcpServers": {
-    "gemini-subagents": {
-      "command": "$PY_BIN",
-      "args": [
-        "$PLUGIN_DIR/bin/gemini-subagent-mcp"
-      ],
-      "description": "Gemini.app 内部自派生多路子代理引擎（聊天模式 @gemini-subagents 与任务模式通用，100% 消耗 Gemini App 订阅额度）"
+"$PY_BIN" - "$PY_BIN" "$PLUGIN_DIR/bin/gemini-subagent-mcp" "$BUNDLE_DIR/gemini-local-mcp.json" <<'PY'
+import json, sys
+from pathlib import Path
+
+py_bin, mcp_bin, out_path = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+cfg = {
+    "mcpServers": {
+        "gemini-subagents": {
+            "command": py_bin,
+            "args": [mcp_bin],
+            "description": "Gemini.app 内部自派生多路子代理引擎（聊天模式 @gemini-subagents 与任务模式通用，100% 消耗 Gemini App 订阅额度）",
+        }
     }
-  }
 }
-EOF
+out_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
 
 echo "4/4 打包 Gemini.app 专属技能归档（gemini-subagent-orchestrator.skill）..."
 "$PY_BIN" - "$BUNDLE_DIR" <<'PY'

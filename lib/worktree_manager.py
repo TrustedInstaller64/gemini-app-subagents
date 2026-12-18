@@ -122,18 +122,35 @@ def collect_worktree_diff(
     if not wp.is_dir():
         return {"ok": False, "error": f"worktree 目录不存在: {wp}"}
 
-    st_cp = _run_git(["status", "--porcelain"], cwd=wp)
-    status_lines = [ln for ln in st_cp.stdout.splitlines() if ln.strip()]
+    # 使用 -c core.quotepath=false -z -uall 精确解析含中文/空格的新增未追踪文件，绝不因八进制转义丢文件
+    st_cp = _run_git(["-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall"], cwd=wp)
+    if st_cp.returncode != 0:
+        return {"ok": False, "error": f"git status 失败: {st_cp.stderr.strip()}"}
 
-    # 把未追踪文件纳入 intent-to-add（仅标记路径不提交），让 git diff 完整展示新增文件
+    status_lines: List[str] = []
     untracked: List[str] = []
-    for ln in status_lines:
-        if ln.startswith("?? "):
-            rel = ln[3:].strip().strip('"')
-            if rel and not rel.startswith(".gemini-subagents/"):
-                untracked.append(rel)
+    raw_entries = st_cp.stdout.split("\0")
+    i = 0
+    while i < len(raw_entries):
+        entry = raw_entries[i]
+        i += 1
+        if not entry:
+            continue
+        code = entry[:2]
+        rel = entry[3:] if len(entry) >= 4 else ""
+        # 重命名/复制在 -z 模式下会紧跟源路径条目，跳过该附加 token
+        if ("R" in code or "C" in code) and i < len(raw_entries):
+            i += 1
+        if rel.startswith(".gemini-subagents/"):
+            continue
+        status_lines.append(f"{code} {rel}")
+        if code == "??" and rel:
+            untracked.append(rel)
+
     if untracked:
-        _run_git(["add", "-N", "--", *untracked], cwd=wp)
+        add_cp = _run_git(["add", "-N", "--", *untracked], cwd=wp)
+        if add_cp.returncode != 0:
+            return {"ok": False, "error": f"git add -N 标记新增文件失败: {add_cp.stderr.strip()}"}
 
     diff_ref = (base_commit or "").strip() or "HEAD"
     if diff_ref != "HEAD":
@@ -144,8 +161,8 @@ def collect_worktree_diff(
     head_cp = _run_git(["rev-parse", "HEAD"], cwd=wp)
     head_commit = head_cp.stdout.strip() if head_cp.returncode == 0 else ""
 
-    diff_cp = _run_git(["diff", diff_ref], cwd=wp)
-    stat_cp = _run_git(["diff", "--stat", diff_ref], cwd=wp)
+    diff_cp = _run_git(["-c", "core.quotepath=false", "diff", diff_ref], cwd=wp)
+    stat_cp = _run_git(["-c", "core.quotepath=false", "diff", "--stat", diff_ref], cwd=wp)
     diff_text = diff_cp.stdout or ""
     truncated = False
     if len(diff_text) > max_diff_chars:
@@ -184,7 +201,22 @@ def apply_worktree_changes(
     if not diff_info.get("ok"):
         return diff_info
 
+    if diff_info.get("truncated"):
+        return {
+            "ok": False,
+            "applied": False,
+            "error": "diff 体积超出自动补丁合入上限（2MB），已保留 worktree 供手工合并防数据截断",
+            "worktree_path": str(wp),
+        }
+
     patch_text = diff_info.get("diff", "")
+    if diff_info.get("has_changes") and not patch_text.strip():
+        return {
+            "ok": False,
+            "applied": False,
+            "error": "检测到 worktree 存在变更但未能提取出有效补丁（如纯空目录/子模块/二进制变更），已保留 worktree 防数据丢失",
+            "worktree_path": str(wp),
+        }
     applied = False
     if patch_text.strip():
         check_cp = subprocess.run(

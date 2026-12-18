@@ -1,5 +1,7 @@
 import ApplicationServices
 import Cocoa
+import CryptoKit
+import Darwin
 import Foundation
 
 // MARK: - Constants & JSON Output
@@ -34,11 +36,39 @@ struct HelperOutput: Codable {
     var needs_attention: Bool?
     var confirmation_title: String?
     var confirmation_body: String?
+    var confirmation_sha256: String?
+    var confirmation_truncated: Bool?
     var approved_tool: String?
     var last_assistant_text: String?
     var body_text: String?
     var backup_skipped: Bool?
     var maybe_sent: Bool?
+}
+
+func sha256Hex(_ text: String) -> String {
+    let digest = SHA256.hash(data: Data(text.utf8))
+    return digest.map { String(format: "%02x", $0) }.joined()
+}
+
+/// 跨进程 UI 派发临界区互斥锁（仅锁住建窗/切模/发送阶段，发送后立即解锁实现真正并行推理）。
+func acquireUiDispatchLock() -> Int32 {
+    let lockPath: String
+    if let stateDir = ProcessInfo.processInfo.environment["GEMINI_SUBAGENT_STATE_DIR"], !stateDir.isEmpty {
+        lockPath = (stateDir as NSString).appendingPathComponent("ax_ui.lock")
+    } else {
+        lockPath = "/tmp/gemini-app-subagents-ax-ui.lock"
+    }
+    let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+    if fd >= 0 {
+        _ = flock(fd, LOCK_EX)
+    }
+    return fd
+}
+
+func releaseUiDispatchLock(_ fd: Int32) {
+    guard fd >= 0 else { return }
+    _ = flock(fd, LOCK_UN)
+    _ = close(fd)
 }
 
 func emitAndExit(_ out: HelperOutput) -> Never {
@@ -180,6 +210,12 @@ func ensureDedicatedWorkerWindow(_ axApp: AXUIElement, forceNewWindow: Bool = fa
             }
             if appeared {
                 let afterWins = getStandardWindows(axApp)
+                // 通过 CFEqual 差集精准锁定本次新建窗口，彻底避免并发错选其他 Worker 窗口
+                if let exactNew = afterWins.first(where: { cand in
+                    !beforeWins.contains(where: { CFEqual($0, cand) })
+                }) {
+                    return (exactNew, true, nil)
+                }
                 for w in afterWins.reversed() {
                     if let mw = mainWin, CFEqual(w, mw) { continue }
                     return (w, true, nil)
@@ -303,10 +339,9 @@ func selectModelFromCandidates(_ axApp: AXUIElement, _ win: AXUIElement, candida
     if candidates.isEmpty {
         return (true, startModel, false, startModel, startModel.isEmpty ? [] : [startModel])
     }
-    for cand in candidates {
-        if modelMatchesTarget(startModel, target: cand) {
-            return (true, startModel, false, startModel, [startModel])
-        }
+    // 仅当当前模型命中首选目标（candidates.first）时直接短路；严禁提前命中 fallback 破坏五档路由
+    if let primary = candidates.first, modelMatchesTarget(startModel, target: primary) {
+        return (true, startModel, false, startModel, [startModel])
     }
     guard let nextItem = findMenuItem(axApp, titles: ["下一个模型", "Next Model"]) else {
         return (false, startModel, false, startModel, startModel.isEmpty ? [] : [startModel])
@@ -319,6 +354,7 @@ func selectModelFromCandidates(_ axApp: AXUIElement, _ win: AXUIElement, candida
         if modelMatchesTarget(cur, target: cand) {
             return (true, cur, cur != startModel, startModel, seen)
         }
+        let loopStart = cur
         for _ in 0..<10 {
             _ = axPress(nextItem)
             let prev = cur
@@ -334,7 +370,7 @@ func selectModelFromCandidates(_ axApp: AXUIElement, _ win: AXUIElement, candida
             if modelMatchesTarget(cur, target: cand) {
                 return (true, cur, cur != startModel, startModel, seen)
             }
-            if cur == startModel { break }
+            if cur == loopStart { break }
         }
     }
     return (false, cur, cur != startModel, startModel, seen)
@@ -380,8 +416,9 @@ func findContentContainer(_ win: AXUIElement) -> AXUIElement {
     return panes.first ?? win
 }
 
-func collectContentTexts(_ el: AXUIElement, maxDepth: Int = 22, depth: Int = 0, out: inout [String]) {
+func collectContentTexts(_ el: AXUIElement, maxDepth: Int = 22, depth: Int = 0, skipEl: AXUIElement? = nil, out: inout [String]) {
     if depth > maxDepth { return }
+    if let skip = skipEl, CFEqual(el, skip) { return }
     let role = axString(el, kAXRoleAttribute)
     if role == "AXOutline" || role == "AXTextArea" { return }
     if role == "AXStaticText" || role == "AXHeading" {
@@ -392,7 +429,7 @@ func collectContentTexts(_ el: AXUIElement, maxDepth: Int = 22, depth: Int = 0, 
         if !picked.isEmpty { out.append(picked) }
     }
     for c in axChildren(el) {
-        collectContentTexts(c, maxDepth: maxDepth, depth: depth + 1, out: &out)
+        collectContentTexts(c, maxDepth: maxDepth, depth: depth + 1, skipEl: skipEl, out: &out)
     }
 }
 
@@ -502,7 +539,11 @@ func isAllowButton(_ el: AXUIElement) -> Bool {
     return t == "允许" || t == "Allow" || d == "允许" || d == "Allow"
 }
 
-func inspectConfirmationCard(_ win: AXUIElement, approveIfVerified: Bool) -> (title: String?, body: String?, approvedTool: String?) {
+func inspectConfirmationCard(
+    _ win: AXUIElement,
+    approveIfVerified: Bool,
+    expectedCardSha256: String? = nil
+) -> (title: String?, body: String?, sha256: String?, truncated: Bool, approvedTool: String?) {
     let content = findContentContainer(win)
     var titleEls: [AXUIElement] = []
     axFindAll(content, maxDepth: 18, pred: { el in
@@ -517,7 +558,7 @@ func inspectConfirmationCard(_ win: AXUIElement, approveIfVerified: Bool) -> (ti
     }, out: &titleEls)
 
     guard let titleEl = titleEls.last else {
-        return (nil, nil, nil)
+        return (nil, nil, nil, false, nil)
     }
     let rawTitle = [axString(titleEl, kAXValueAttribute), axString(titleEl, kAXTitleAttribute), axString(titleEl, kAXDescriptionAttribute)]
         .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
@@ -525,12 +566,16 @@ func inspectConfirmationCard(_ win: AXUIElement, approveIfVerified: Bool) -> (ti
     var cardContainer = axParent(titleEl)
     var cardBodyTexts: [String] = []
     var allowBtn: AXUIElement? = nil
+    let uiLabelNoise: Set<String> = ["允许", "Allow", "拒绝", "Deny", "取消", "Cancel", "始终允许", "Always Allow"]
 
     for _ in 0..<4 {
         guard let container = cardContainer, !CFEqual(container, win) else { break }
         var texts: [String] = []
-        collectContentTexts(container, maxDepth: 5, out: &texts)
-        if !texts.isEmpty { cardBodyTexts = texts }
+        collectContentTexts(container, maxDepth: 5, skipEl: titleEl, out: &texts)
+        let filtered = texts.filter { t in
+            t != rawTitle && !uiLabelNoise.contains(t)
+        }
+        if !filtered.isEmpty { cardBodyTexts = filtered }
 
         var btns: [AXUIElement] = []
         axFindAll(container, maxDepth: 4, pred: isAllowButton, out: &btns)
@@ -541,14 +586,24 @@ func inspectConfirmationCard(_ win: AXUIElement, approveIfVerified: Bool) -> (ti
         cardContainer = axParent(container)
     }
 
-    let bodyJoined = String(cardBodyTexts.joined(separator: "\n").prefix(1200))
+    let fullBody = cardBodyTexts.joined(separator: "\n")
+    let maxBodyChars = 16384
+    let isTruncated = fullBody.count > maxBodyChars
+    let bodyJoined = isTruncated ? String(fullBody.prefix(maxBodyChars)) : fullBody
+    let cardSha = sha256Hex("\(rawTitle.trimmingCharacters(in: .whitespacesAndNewlines))\n---\n\(bodyJoined.trimmingCharacters(in: .whitespacesAndNewlines))")
+
     var approved: String? = nil
-    if approveIfVerified, let btn = allowBtn, let toolName = matchToolConfirmationTitle(rawTitle) {
+    if approveIfVerified,
+       !isTruncated,
+       let expected = expectedCardSha256, !expected.isEmpty,
+       expected.lowercased() == cardSha.lowercased(),
+       let btn = allowBtn,
+       let toolName = matchToolConfirmationTitle(rawTitle) {
         if axPress(btn) == .success {
             approved = toolName
         }
     }
-    return (rawTitle, bodyJoined, approved)
+    return (rawTitle, bodyJoined, cardSha, isTruncated, approved)
 }
 
 // MARK: - Sidebar Conversation Lookup
@@ -683,14 +738,31 @@ if cmd == "run-temp-chat" {
         .filter { !$0.isEmpty }
     let closeWin = hasFlag("--close-window")
 
+    // 仅锁住“建新窗 -> 临时对话 -> 切模型 -> 发送” UI 派发临界区，发送完成后立即释放锁支持多窗并发推理
+    var uiLockFd = acquireUiDispatchLock()
     let winRes = ensureDedicatedWorkerWindow(axApp, forceNewWindow: true)
     guard let win = winRes.window else {
+        releaseUiDispatchLock(uiLockFd)
         emitAndExit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法创建临时对话后台窗口"))
     }
-    defer {
+
+    var startModelToRestore = ""
+    var modelRestored = false
+    func cleanupAndEmit(_ out: HelperOutput) -> Never {
+        if uiLockFd >= 0 {
+            releaseUiDispatchLock(uiLockFd)
+            uiLockFd = -1
+        }
+        if !modelRestored && !startModelToRestore.isEmpty {
+            let restoreFd = acquireUiDispatchLock()
+            restoreModelIfChanged(axApp, win, originalModel: startModelToRestore)
+            releaseUiDispatchLock(restoreFd)
+            modelRestored = true
+        }
         if closeWin && winRes.created {
             closeWorkerWindowSafely(axApp, win)
         }
+        emitAndExit(out)
     }
 
     if let tempItem = findMenuItem(axApp, titles: ["发起新的临时对话", "New Temporary Chat"]) {
@@ -702,6 +774,7 @@ if cmd == "run-temp-chat" {
     }
 
     let modelSel = selectModelFromCandidates(axApp, win, candidates: modelCandidates)
+    startModelToRestore = modelSel.startModel
     let beforeTexts: [String] = {
         var t: [String] = []
         collectContentTexts(findContentContainer(win), out: &t)
@@ -709,9 +782,11 @@ if cmd == "run-temp-chat" {
     }()
 
     let sendRes = writeAndSendPrompt(win, prompt: prompt)
+    releaseUiDispatchLock(uiLockFd)
+    uiLockFd = -1
+
     if !sendRes.ok {
-        restoreModelIfChanged(axApp, win, originalModel: modelSel.startModel)
-        emitAndExit(HelperOutput(
+        cleanupAndEmit(HelperOutput(
             ok: false,
             code: 14,
             error: sendRes.error,
@@ -721,24 +796,42 @@ if cmd == "run-temp-chat" {
         ))
     }
 
-    _ = waitUntil(timeoutSec: 10.0, intervalMs: 120) {
+    let promptTrimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    let promptLineSet = Set(
+        prompt.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    )
+    let beforeSet = Set(beforeTexts)
+    func filterAssistantDelta(_ texts: [String]) -> [String] {
+        return texts.filter { raw in
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty || beforeSet.contains(raw) || beforeSet.contains(t) { return false }
+            if t == promptTrimmed || promptLineSet.contains(t) { return false }
+            if t.count >= 24 && promptTrimmed.contains(t) { return false }
+            return true
+        }
+    }
+
+    var sawRunning = waitUntil(timeoutSec: 10.0, intervalMs: 120) {
         findStopButton(win) != nil
     }
 
     let deadline = CFAbsoluteTimeGetCurrent() + timeoutSec
-    var lastJoined = ""
+    var lastAnswerJoined = ""
     var stableTicks = 0
     var finished = false
 
     while CFAbsoluteTimeGetCurrent() < deadline {
         let isRunning = (findStopButton(win) != nil)
+        if isRunning { sawRunning = true }
+
         var curTexts: [String] = []
         collectContentTexts(findContentContainer(win), out: &curTexts)
-        let joined = curTexts.joined(separator: "\n")
-        let flags = detectRateLimitOrQuota(joined)
+        let joinedAll = curTexts.joined(separator: "\n")
+        let flags = detectRateLimitOrQuota(joinedAll)
         if flags.rateLimited || flags.quotaExhausted {
-            restoreModelIfChanged(axApp, win, originalModel: modelSel.startModel)
-            emitAndExit(HelperOutput(
+            cleanupAndEmit(HelperOutput(
                 ok: false,
                 code: 19,
                 error: flags.quotaExhausted ? "Gemini App 用量限额已达上限" : "触发短时间限流（Too many requests）",
@@ -748,35 +841,37 @@ if cmd == "run-temp-chat" {
             ))
         }
 
-        if !isRunning && curTexts.count > beforeTexts.count {
-            if joined == lastJoined && !joined.isEmpty {
+        let answerDelta = filterAssistantDelta(curTexts)
+        let answerJoined = answerDelta.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !isRunning && !answerJoined.isEmpty && (sawRunning || !answerDelta.isEmpty) {
+            if answerJoined == lastAnswerJoined {
                 stableTicks += 1
                 if stableTicks >= 3 {
                     finished = true
                     break
                 }
             } else {
-                lastJoined = joined
+                lastAnswerJoined = answerJoined
                 stableTicks = 0
             }
         }
         usleep(400_000)
     }
 
-    restoreModelIfChanged(axApp, win, originalModel: modelSel.startModel)
-
     var finalTexts: [String] = []
     collectContentTexts(findContentContainer(win), out: &finalTexts)
-    let promptSnippet = String(prompt.prefix(60))
-    let delta = finalTexts.filter { t in
-        !beforeTexts.contains(t) && !t.contains(promptSnippet)
-    }
-    let answer = delta.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    let answer = filterAssistantDelta(finalTexts).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
 
-    if !finished && answer.isEmpty {
-        emitAndExit(HelperOutput(ok: false, code: 124, error: "临时对话子代理等待回答超时", model_actual: modelSel.actual))
+    if !finished {
+        cleanupAndEmit(HelperOutput(
+            ok: false,
+            code: 124,
+            error: "临时对话子代理等待回答超时",
+            model_actual: modelSel.actual.isEmpty ? nil : modelSel.actual,
+            body_text: answer.isEmpty ? nil : answer
+        ))
     }
-    emitAndExit(HelperOutput(
+    cleanupAndEmit(HelperOutput(
         ok: true,
         code: 0,
         message: "临时对话子代理完成",
@@ -820,6 +915,10 @@ if cmd == "dispatch-task-slot" {
         emitAndExit(HelperOutput(ok: false, code: 13, error: "任务槽位正文仍有运行中 stop_button", conv_id: convId, in_progress: true))
     }
 
+    var preTexts: [String] = []
+    collectContentTexts(findContentContainer(win), out: &preTexts)
+    let baselineLastText = preTexts.last
+
     let modelSel = selectModelFromCandidates(axApp, win, candidates: modelCandidates)
     let sendRes = writeAndSendPrompt(win, prompt: prompt)
     if !sendRes.ok {
@@ -841,6 +940,7 @@ if cmd == "dispatch-task-slot" {
         model_actual: modelSel.actual.isEmpty ? nil : modelSel.actual,
         model_changed: modelSel.changed,
         conv_id: convId,
+        last_assistant_text: baselineLastText,
         backup_skipped: sendRes.backupSkipped
     ))
 }
@@ -850,6 +950,7 @@ if cmd == "poll-task-slot" {
         emitAndExit(HelperOutput(ok: false, code: 2, error: "poll-task-slot 需要 --conv-id"))
     }
     let approveVerified = hasFlag("--approve-verified-card")
+    let expectedCardSha = argValue("--expected-card-sha256")
     let winRes = ensureDedicatedWorkerWindow(axApp, forceNewWindow: false)
     guard let win = winRes.window else {
         emitAndExit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位后台工作窗口"))
@@ -861,6 +962,8 @@ if cmd == "poll-task-slot" {
     let flags = sidebarFlags(slot.desc)
     var cardTitle: String? = nil
     var cardBody: String? = nil
+    var cardSha: String? = nil
+    var cardTruncated: Bool? = nil
     var approvedTool: String? = nil
     var lastText: String? = nil
     var bodyJoined = ""
@@ -868,9 +971,15 @@ if cmd == "poll-task-slot" {
     if flags.needsAttention || approveVerified || !flags.inProgress {
         _ = axPress(slot.el)
         usleep(200_000)
-        let card = inspectConfirmationCard(win, approveIfVerified: approveVerified)
+        let card = inspectConfirmationCard(
+            win,
+            approveIfVerified: approveVerified,
+            expectedCardSha256: expectedCardSha
+        )
         cardTitle = card.title
         cardBody = card.body
+        cardSha = card.sha256
+        cardTruncated = card.truncated ? true : nil
         approvedTool = card.approvedTool
 
         var texts: [String] = []
@@ -891,6 +1000,8 @@ if cmd == "poll-task-slot" {
         needs_attention: flags.needsAttention || (cardTitle != nil && approvedTool == nil),
         confirmation_title: cardTitle,
         confirmation_body: cardBody,
+        confirmation_sha256: cardSha,
+        confirmation_truncated: cardTruncated,
         approved_tool: approvedTool,
         last_assistant_text: lastText,
         body_text: bodyJoined

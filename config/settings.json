@@ -59,7 +59,7 @@
       ".npmrc",
       ".pypirc",
       "Keychain",
-      "config.json",
+      ".gemini/config/config.json",
       "Cookies",
       "oauth",
       "credentials"

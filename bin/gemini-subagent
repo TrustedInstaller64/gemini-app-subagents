@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import os
 import subprocess
 import sys
 import time
@@ -38,27 +40,30 @@ def _emit(data: Dict[str, Any]) -> int:
 
 
 def _spawn_detached_worker(orch: SubagentOrchestrator, kind: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """派生独立脱离会话的后台子进程执行长任务，并立即返回 run_id 与 worker_pid。"""
+    """派生独立脱离会话的后台子进程执行长任务，先落盘再启动并加锁回填 worker_pid 防状态倒灌。"""
     run_id = f"gsub-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     spec_file = orch.state_dir / "prompts" / f"{run_id}_bgspec.json"
     log_file = orch.state_dir / "logs" / f"{run_id}.log"
+    lock_file = orch.state_dir / "runs" / f".{run_id}.lock"
 
     spec_file.write_text(
         json.dumps({"run_id": run_id, "kind": kind, "payload": payload}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
-    # 先写入初始占位状态，确保调用方立刻查 status 可见
     initial_state: Dict[str, Any] = {
         "ok": True,
         "run_id": run_id,
         "kind": kind,
         "status": "running",
+        "worker_pid": None,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
         "finished_at": None,
         "log_path": str(log_file),
         "agents": [],
     }
+    # 必须在 Popen 前落盘初始状态，避免快速退出的子进程终态被父进程倒灌覆盖
+    orch._persist_run(initial_state)
 
     with open(log_file, "ab") as log_fh:
         proc = subprocess.Popen(
@@ -70,7 +75,17 @@ def _spawn_detached_worker(orch: SubagentOrchestrator, kind: str, payload: Dict[
         )
 
     initial_state["worker_pid"] = proc.pid
-    orch._persist_run(initial_state)
+    with open(lock_file, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            rf = orch._run_file_path(run_id)
+            if rf is not None and rf.is_file():
+                cur = json.loads(rf.read_text(encoding="utf-8"))
+                if cur.get("status") == "running" and cur.get("finished_at") is None:
+                    cur["worker_pid"] = proc.pid
+                    orch._persist_run(cur)
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
     return initial_state
 
 
@@ -84,51 +99,86 @@ def _run_bg_worker(spec_file: str) -> int:
     # 独立后台子进程内同步等待到完整结束（不限 165s 截断）
     max_wait = max(3600.0, float(payload.get("timeout_min") or 15) * 60.0 + 120.0)
     orch.settings["mcp_wait_seconds_max"] = max_wait
+    lock_file = orch.state_dir / "runs" / f".{run_id}.lock"
 
-    if kind == "single":
-        res = orch.spawn_subagent(
-            prompt=str(payload.get("prompt") or ""),
-            role=str(payload.get("role") or "subagent"),
-            task_type=str(payload.get("task_type") or "auto"),
-            mode=str(payload.get("mode") or "auto"),
-            model=str(payload.get("model") or ""),
-            dir_path=str(payload.get("dir") or ""),
-            writable=bool(payload.get("writable", False)),
-            timeout_min=payload.get("timeout_min"),
-            wait_seconds=max_wait,
-            background=False,
-            run_id_override=run_id,
-        )
-    elif kind == "parallel":
-        res = orch.spawn_parallel(
-            tasks=list(payload.get("tasks") or []),
-            max_concurrency=payload.get("max_concurrency"),
-            wait_seconds=max_wait,
-            background=False,
-            run_id_override=run_id,
-        )
-    elif kind == "code_pair":
-        res = orch.spawn_code_pair(
-            prompt=str(payload.get("prompt") or ""),
-            dir_path=str(payload.get("dir") or ""),
-            writable=bool(payload.get("writable", True)),
-            timeout_min=payload.get("timeout_min"),
-            wait_seconds=max_wait,
-            background=False,
-            run_id_override=run_id,
-        )
-    elif kind == "review_cluster":
-        res = orch.spawn_review_cluster(
-            target=str(payload.get("target") or ""),
-            dir_path=str(payload.get("dir") or ""),
-            perspectives=payload.get("perspectives"),
-            mode=str(payload.get("mode") or "auto"),
-            wait_seconds=max_wait,
-            background=False,
-            run_id_override=run_id,
-        )
-    else:
-        res = {"ok": False, "error": f"未知后台任务类型: {kind}"}
+    try:
+        if kind == "single":
+            res = orch.spawn_subagent(
+                prompt=str(payload.get("prompt") or ""),
+                role=str(payload.get("role") or "subagent"),
+                task_type=str(payload.get("task_type") or "auto"),
+                mode=str(payload.get("mode") or "auto"),
+                model=str(payload.get("model") or ""),
+                dir_path=str(payload.get("dir") or ""),
+                writable=bool(payload.get("writable", False)),
+                timeout_min=payload.get("timeout_min"),
+                wait_seconds=max_wait,
+                background=False,
+                run_id_override=run_id,
+            )
+        elif kind == "parallel":
+            res = orch.spawn_parallel(
+                tasks=list(payload.get("tasks") or []),
+                max_concurrency=payload.get("max_concurrency"),
+                wait_seconds=max_wait,
+                background=False,
+                run_id_override=run_id,
+            )
+        elif kind == "code_pair":
+            res = orch.spawn_code_pair(
+                prompt=str(payload.get("prompt") or ""),
+                dir_path=str(payload.get("dir") or ""),
+                writable=bool(payload.get("writable", True)),
+                timeout_min=payload.get("timeout_min"),
+                wait_seconds=max_wait,
+                background=False,
+                run_id_override=run_id,
+            )
+        elif kind == "review_cluster":
+            res = orch.spawn_review_cluster(
+                target=str(payload.get("target") or ""),
+                dir_path=str(payload.get("dir") or ""),
+                perspectives=payload.get("perspectives"),
+                mode=str(payload.get("mode") or "auto"),
+                wait_seconds=max_wait,
+                background=False,
+                run_id_override=run_id,
+            )
+        else:
+            res = {"ok": False, "code": "INVALID_ARGUMENT", "error": f"未知后台任务类型: {kind}"}
+    except Exception as exc:
+        res = {"ok": False, "code": "WORKER_EXCEPTION", "error": f"后台 worker 异常: {exc}"}
+
+    # 若 spawn_* 在入参/熔断阶段早退未触发 _launch_async_run 落盘，显式持久化错误终态防原因丢失
+    with open(lock_file, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            rf = orch._run_file_path(run_id)
+            need_write = True
+            if rf is not None and rf.is_file():
+                try:
+                    disk = json.loads(rf.read_text(encoding="utf-8"))
+                    if disk.get("status") != "running" and disk.get("finished_at"):
+                        need_write = False
+                except Exception:
+                    pass
+            if need_write:
+                err_state: Dict[str, Any] = {
+                    "ok": bool(res.get("ok", False)),
+                    "run_id": run_id,
+                    "kind": kind,
+                    "status": str(res.get("status") or ("completed" if res.get("ok") else "failed")),
+                    "worker_pid": os.getpid(),
+                    "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
+                    "agents": list(res.get("agents") or []),
+                }
+                if res.get("code"):
+                    err_state["code"] = res["code"]
+                if res.get("error"):
+                    err_state["error"] = res["error"]
+                orch._persist_run(err_state)
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
     return 0 if res.get("ok") else 1
 
@@ -228,6 +278,8 @@ def main() -> int:
 
     if args.cmd == "dispatch":
         prompt = _read_text_arg(args.prompt, args.prompt_file)
+        if not prompt.strip():
+            return _emit({"ok": False, "code": "INVALID_ARGUMENT", "error": "prompt 不能为空"})
         guard = check_recursion_guard(prompt=prompt, settings=orch.settings)
         if not guard["ok"]:
             return _emit(guard)
@@ -265,7 +317,11 @@ def main() -> int:
 
     if args.cmd == "parallel":
         tasks = json.loads(Path(args.tasks_file).read_text(encoding="utf-8"))
-        for t in tasks:
+        if not isinstance(tasks, list) or not tasks:
+            return _emit({"ok": False, "code": "INVALID_ARGUMENT", "error": "tasks-file 必须包含非空 JSON 数组"})
+        for idx, t in enumerate(tasks, start=1):
+            if not isinstance(t, dict) or not str(t.get("prompt") or "").strip():
+                return _emit({"ok": False, "code": "INVALID_ARGUMENT", "error": f"第 {idx} 个并行子任务的 prompt 不能为空"})
             guard = check_recursion_guard(prompt=str(t.get("prompt") or ""), settings=orch.settings)
             if not guard["ok"]:
                 return _emit(guard)
@@ -288,6 +344,10 @@ def main() -> int:
 
     if args.cmd == "code-pair":
         prompt = _read_text_arg(args.prompt, args.prompt_file)
+        if not prompt.strip():
+            return _emit({"ok": False, "code": "INVALID_ARGUMENT", "error": "prompt 不能为空"})
+        if not (args.dir or "").strip():
+            return _emit({"ok": False, "code": "INVALID_ARGUMENT", "error": "dir 不能为空"})
         guard = check_recursion_guard(prompt=prompt, settings=orch.settings)
         if not guard["ok"]:
             return _emit(guard)
@@ -317,6 +377,11 @@ def main() -> int:
 
     if args.cmd == "review-cluster":
         target = _read_text_arg(args.target, args.target_file)
+        if not target.strip():
+            return _emit({"ok": False, "code": "INVALID_ARGUMENT", "error": "target 不能为空"})
+        guard = check_recursion_guard(prompt=target, settings=orch.settings)
+        if not guard["ok"]:
+            return _emit(guard)
         persp = [x.strip() for x in args.perspectives.split(",") if x.strip()] if args.perspectives else None
         if args.background:
             return _emit(

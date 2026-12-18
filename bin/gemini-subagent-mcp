@@ -122,6 +122,7 @@ RAW_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "subagent_status",
         "description": "按 run_id 查询或等待后台子代理运行状态、各子代理完整结果与 git diff；不传 run_id 时列出近期运行记录。",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -152,14 +153,25 @@ class StdioMcpServer:
     def _send_error(self, req_id: Any, code: int, message: str) -> None:
         self._send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
 
-    def _handle_tool_call(self, req_id: Any, params: Dict[str, Any]) -> None:
-        name = str(params.get("name") or "")
-        args = params.get("arguments") or {}
-        if not isinstance(args, dict):
-            self._send_error(req_id, -32602, "arguments 必须是 JSON 对象")
-            return
+    @staticmethod
+    def _as_float(val: Any, default: float) -> float:
+        if val is None or isinstance(val, bool):
+            return default
+        return float(val)
 
+    def _handle_tool_call(self, req_id: Any, params: Any) -> None:
         try:
+            if not isinstance(params, dict):
+                self._send_error(req_id, -32602, "params 必须是 JSON 对象")
+                return
+            name = str(params.get("name") or "")
+            args = params.get("arguments")
+            if args is None:
+                args = {}
+            if not isinstance(args, dict):
+                self._send_error(req_id, -32602, "arguments 必须是 JSON 对象")
+                return
+
             if name == "spawn_subagent":
                 res = self.orchestrator.spawn_subagent(
                     prompt=str(args.get("prompt") or ""),
@@ -170,14 +182,18 @@ class StdioMcpServer:
                     dir_path=str(args.get("dir") or ""),
                     writable=bool(args.get("writable", False)),
                     timeout_min=args.get("timeout_min"),
-                    wait_seconds=float(args.get("wait_seconds", 145)),
+                    wait_seconds=self._as_float(args.get("wait_seconds"), 145.0),
                     background=bool(args.get("background", False)),
                 )
             elif name == "spawn_parallel":
+                raw_tasks = args.get("tasks")
+                if not isinstance(raw_tasks, list):
+                    self._send_error(req_id, -32602, "tasks 必须是数组")
+                    return
                 res = self.orchestrator.spawn_parallel(
-                    tasks=list(args.get("tasks") or []),
+                    tasks=raw_tasks,
                     max_concurrency=args.get("max_concurrency"),
-                    wait_seconds=float(args.get("wait_seconds", 145)),
+                    wait_seconds=self._as_float(args.get("wait_seconds"), 145.0),
                     background=bool(args.get("background", False)),
                 )
             elif name == "spawn_code_pair":
@@ -186,7 +202,7 @@ class StdioMcpServer:
                     dir_path=str(args.get("dir") or ""),
                     writable=bool(args.get("writable", True)),
                     timeout_min=args.get("timeout_min"),
-                    wait_seconds=float(args.get("wait_seconds", 145)),
+                    wait_seconds=self._as_float(args.get("wait_seconds"), 145.0),
                     background=bool(args.get("background", False)),
                 )
             elif name == "spawn_review_cluster":
@@ -195,7 +211,7 @@ class StdioMcpServer:
                     dir_path=str(args.get("dir") or ""),
                     perspectives=args.get("perspectives"),
                     mode=str(args.get("mode") or "auto"),
-                    wait_seconds=float(args.get("wait_seconds", 145)),
+                    wait_seconds=self._as_float(args.get("wait_seconds"), 145.0),
                     background=bool(args.get("background", False)),
                 )
             elif name == "subagent_status":
@@ -203,7 +219,7 @@ class StdioMcpServer:
                 if rid:
                     res = self.orchestrator.get_run_status(
                         run_id=rid,
-                        wait_seconds=float(args.get("wait_seconds", 0)),
+                        wait_seconds=self._as_float(args.get("wait_seconds"), 0.0),
                     )
                 else:
                     res = {"ok": True, "runs": self.orchestrator.list_runs()}

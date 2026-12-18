@@ -17,6 +17,7 @@ import fcntl
 import json
 import os
 import random
+import re
 import subprocess
 import threading
 import time
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from .model_router import infer_execution_mode, load_settings, resolve_model_plan
-from .safety_gate import audit_confirmation_card
+from .safety_gate import audit_confirmation_card, compute_card_fingerprint
 from .worktree_manager import (
     apply_worktree_changes,
     cleanup_worktree,
@@ -39,6 +40,26 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_AX_BIN = PLUGIN_ROOT / "bin" / "gemini-ax-subagent"
 
 LEAF_MARKER = "[GEMINI-SUBAGENT-LEAF"
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_MAX_IN_MEMORY_RUNS = 64
+
+
+def validate_safe_identifier(value: Any, field_name: str = "id") -> Optional[str]:
+    """校验 run_id / agent_id 不含路径分隔符或 ..，彻底杜绝路径穿越。"""
+    if not isinstance(value, str):
+        return f"{field_name} 必须是字符串"
+    cleaned = value.strip()
+    if not cleaned:
+        return f"{field_name} 不能为空"
+    if ".." in cleaned or "/" in cleaned or "\\" in cleaned or not _SAFE_ID_RE.match(cleaned):
+        return f"非法 {field_name}（仅允许字母、数字及 . _ -，且禁止 .. 或路径分隔符）: {cleaned!r}"
+    return None
+
+
+def _is_within_dir(base_dir: Path, target_path: Path) -> bool:
+    base = base_dir.resolve()
+    target = target_path.resolve()
+    return target == base or str(target).startswith(str(base).rstrip("/") + "/")
 
 RATE_LIMIT_SIGNALS = [
     "too many requests",
@@ -296,10 +317,13 @@ class SubprocessAxBackend:
         self,
         conv_id: str,
         approve_verified_card: bool = False,
+        expected_card_sha256: str = "",
     ) -> Dict[str, Any]:
         args = ["poll-task-slot", "--conv-id", conv_id]
         if approve_verified_card:
             args.append("--approve-verified-card")
+            if expected_card_sha256:
+                args.extend(["--expected-card-sha256", expected_card_sha256])
         return self._exec(args, timeout_sec=20.0)
 
 
@@ -324,21 +348,23 @@ class SubagentOrchestrator:
         self._last_ui_dispatch_ts = 0.0
 
     @contextmanager
-    def _ui_dispatch_lock(self) -> Iterator[None]:
+    def _ui_dispatch_lock(self, apply_jitter: bool = True) -> Iterator[None]:
         lock_file = self.state_dir / "dispatch.lock"
         with open(lock_file, "a+", encoding="utf-8") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
-                jitter = self.settings.get("dispatch_jitter_sec", [1.0, 2.2])
-                lo = float(jitter[0]) if isinstance(jitter, list) and len(jitter) >= 1 else 0.0
-                hi = float(jitter[1]) if isinstance(jitter, list) and len(jitter) >= 2 else lo
-                if hi > 0 and self._last_ui_dispatch_ts > 0:
-                    gap = random.uniform(lo, hi)
-                    elapsed = time.monotonic() - self._last_ui_dispatch_ts
-                    if elapsed < gap:
-                        self.sleep_fn(gap - elapsed)
+                if apply_jitter:
+                    jitter = self.settings.get("dispatch_jitter_sec", [1.0, 2.2])
+                    lo = float(jitter[0]) if isinstance(jitter, list) and len(jitter) >= 1 else 0.0
+                    hi = float(jitter[1]) if isinstance(jitter, list) and len(jitter) >= 2 else lo
+                    if hi > 0 and self._last_ui_dispatch_ts > 0:
+                        gap = random.uniform(lo, hi)
+                        elapsed = time.monotonic() - self._last_ui_dispatch_ts
+                        if elapsed < gap:
+                            self.sleep_fn(gap - elapsed)
                 yield
-                self._last_ui_dispatch_ts = time.monotonic()
+                if apply_jitter:
+                    self._last_ui_dispatch_ts = time.monotonic()
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
@@ -472,14 +498,41 @@ class SubagentOrchestrator:
                     leases.pop(conv_id, None)
                     self._save_leases_unlocked(leases)
 
+    def _run_file_path(self, run_id: str) -> Optional[Path]:
+        if validate_safe_identifier(run_id, "run_id") is not None:
+            return None
+        runs_dir = (self.state_dir / "runs").resolve()
+        rf = (runs_dir / f"{run_id.strip()}.json").resolve()
+        if not _is_within_dir(runs_dir, rf) or rf.parent != runs_dir:
+            return None
+        return rf
+
     def _persist_run(self, run_state: Dict[str, Any]) -> None:
-        rf = self.state_dir / "runs" / f"{run_state['run_id']}.json"
+        rid = str(run_state.get("run_id") or "")
+        rf = self._run_file_path(rid)
+        if rf is None:
+            raise ValueError(f"非法 run_id，拒绝持久化: {rid!r}")
         self._atomic_write_json(rf, run_state)
 
     def _snapshot_and_persist(self, run_state: Dict[str, Any]) -> None:
         with self._mem_lock:
             snap = json.loads(json.dumps(run_state))
         self._persist_run(snap)
+
+    def _prune_finished_in_memory_runs(self) -> None:
+        """防止常驻 MCP 进程中 _active_runs / _run_events 随运行次数无界增长。"""
+        with self._mem_lock:
+            if len(self._active_runs) <= _MAX_IN_MEMORY_RUNS:
+                return
+            finished_ids = [
+                rid
+                for rid in list(self._active_runs.keys())
+                if (self._run_events.get(rid) is not None and self._run_events[rid].is_set())
+            ]
+            overflow = len(self._active_runs) - _MAX_IN_MEMORY_RUNS
+            for rid in finished_ids[:overflow]:
+                self._active_runs.pop(rid, None)
+                self._run_events.pop(rid, None)
 
     def _read_disk_run_status(self, rf: Path) -> Dict[str, Any]:
         try:
@@ -497,17 +550,22 @@ class SubagentOrchestrator:
             return {"ok": False, "error": f"读取任务状态损坏: {exc}"}
 
     def get_run_status(self, run_id: str, wait_seconds: float = 0.0) -> Dict[str, Any]:
+        id_err = validate_safe_identifier(run_id, "run_id")
+        if id_err is not None:
+            return {"ok": False, "code": "INVALID_ARGUMENT", "error": id_err}
+        clean_id = run_id.strip()
+
         cap = min(float(wait_seconds), float(self.settings.get("mcp_wait_seconds_max", 165))) if wait_seconds > 0 else 0.0
         with self._mem_lock:
-            ev = self._run_events.get(run_id)
+            ev = self._run_events.get(clean_id)
         if cap > 0 and ev is not None:
             ev.wait(timeout=cap)
         with self._mem_lock:
-            if run_id in self._active_runs:
-                return json.loads(json.dumps(self._active_runs[run_id]))
-        rf = self.state_dir / "runs" / f"{run_id}.json"
-        if not rf.is_file():
-            return {"ok": False, "error": f"未找到 run_id={run_id}"}
+            if clean_id in self._active_runs:
+                return json.loads(json.dumps(self._active_runs[clean_id]))
+        rf = self._run_file_path(clean_id)
+        if rf is None or not rf.is_file():
+            return {"ok": False, "error": f"未找到 run_id={clean_id}"}
 
         data = self._read_disk_run_status(rf)
         if cap > 0 and data.get("status") == "running":
@@ -515,7 +573,7 @@ class SubagentOrchestrator:
             while time.monotonic() < deadline and data.get("status") == "running":
                 self.sleep_fn(0.25)
                 if not rf.is_file():
-                    return {"ok": False, "error": f"未找到 run_id={run_id}"}
+                    return {"ok": False, "error": f"未找到 run_id={clean_id}"}
                 data = self._read_disk_run_status(rf)
         return data
 
@@ -575,7 +633,25 @@ class SubagentOrchestrator:
         next_depth: int,
         max_depth: int,
     ) -> Dict[str, Any]:
-        agent_id = str(spec.get("agent_id") or f"ag-{uuid.uuid4().hex[:8]}")
+        agent_id = str(spec.get("agent_id") or f"ag-{uuid.uuid4().hex[:8]}").strip()
+        aid_err = validate_safe_identifier(agent_id, "agent_id")
+        if aid_err is not None:
+            return {
+                "agent_id": agent_id,
+                "role": str(spec.get("role") or "subagent"),
+                "status": "failed",
+                "error": aid_err,
+                "finished_at": _now_iso(),
+            }
+        rid_err = validate_safe_identifier(run_id, "run_id")
+        if rid_err is not None:
+            return {
+                "agent_id": agent_id,
+                "role": str(spec.get("role") or "subagent"),
+                "status": "failed",
+                "error": rid_err,
+                "finished_at": _now_iso(),
+            }
         role = str(spec.get("role") or "subagent")
         raw_prompt = str(spec.get("prompt") or "").strip()
         dir_path = str(spec.get("dir") or "").strip()
@@ -673,7 +749,13 @@ class SubagentOrchestrator:
                 effective_dir = wt_info["effective_dir"]
                 record["worktree"] = wt_info
 
-        result_dir = Path(mount_dir) / ".gemini-subagents" / "runs" / run_id / agent_id
+        runs_base = (Path(mount_dir) / ".gemini-subagents" / "runs").resolve()
+        result_dir = (runs_base / run_id / agent_id).resolve()
+        if not _is_within_dir(runs_base, result_dir):
+            record["status"] = "failed"
+            record["error"] = "result_dir 超出允许的运行结果目录边界"
+            record["finished_at"] = _now_iso()
+            return record
         result_dir.mkdir(parents=True, exist_ok=True)
         result_file = result_dir / "result.md"
         if result_file.exists():
@@ -736,50 +818,93 @@ class SubagentOrchestrator:
                 return record
 
             record["model_actual"] = disp.get("model_actual") or model_plan["primary"]
+            baseline_text = str(disp.get("last_assistant_text") or "").strip()
 
             poll_interval = float(self.settings.get("task_poll_interval_sec", 2.0))
             deadline = time.monotonic() + timeout_sec
             safety_events: List[Dict[str, Any]] = []
             blocked_by_safety: Optional[Dict[str, Any]] = None
+            saw_in_progress = False
+            consecutive_poll_errors = 0
 
             while time.monotonic() < deadline:
                 if result_file.is_file():
                     content = result_file.read_text(encoding="utf-8", errors="replace")
-                    lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
-                    if lines and lines[-1] == "DONE":
-                        body = "\n".join(content.splitlines()[:-1]).strip() if content.splitlines() else content
+                    raw_lines = content.splitlines()
+                    last_non_empty_idx = -1
+                    for idx_ln in range(len(raw_lines) - 1, -1, -1):
+                        if raw_lines[idx_ln].strip():
+                            last_non_empty_idx = idx_ln
+                            break
+                    if last_non_empty_idx >= 0 and raw_lines[last_non_empty_idx].strip() == "DONE":
+                        body = "\n".join(raw_lines[:last_non_empty_idx]).strip()
                         record["status"] = "completed"
                         record["result"] = body
                         break
 
-                poll_res = self.backend.poll_task_slot(conv_id=conv_id, approve_verified_card=False)
+                with self._ui_dispatch_lock(apply_jitter=False):
+                    poll_res = self.backend.poll_task_slot(conv_id=conv_id, approve_verified_card=False)
+
+                if not poll_res.get("ok"):
+                    consecutive_poll_errors += 1
+                    err_code = poll_res.get("code")
+                    if err_code in (10, 11, 12, 15) or consecutive_poll_errors >= 3:
+                        record["status"] = "failed"
+                        record["error"] = f"任务槽位轮询失败: {poll_res.get('error') or f'code={err_code}'}"
+                        break
+                    self.sleep_fn(poll_interval)
+                    continue
+
+                consecutive_poll_errors = 0
+                if poll_res.get("conv_found") is False:
+                    record["status"] = "failed"
+                    record["error"] = f"任务槽位 {conv_id} 在侧边栏中已丢失，提前终止轮询"
+                    break
+
                 if poll_res.get("quota_exhausted") or _is_quota_exhausted(str(poll_res.get("body_text", ""))):
                     record["status"] = "quota_exhausted"
                     record["error"] = "Gemini App 已触发用量限额横幅"
                     break
 
+                if poll_res.get("in_progress") or poll_res.get("needs_attention"):
+                    saw_in_progress = True
+
                 if poll_res.get("needs_attention"):
                     card_title = str(poll_res.get("confirmation_title") or "")
                     card_body = str(poll_res.get("confirmation_body") or "")
+                    card_truncated = bool(poll_res.get("confirmation_truncated", False))
+                    card_sha = str(
+                        poll_res.get("confirmation_sha256")
+                        or compute_card_fingerprint(card_title, card_body)
+                    )
                     verdict = audit_confirmation_card(
                         card_title=card_title,
                         card_body=card_body,
                         workspace_root=effective_dir,
                         allowed_roots=[mount_dir, str(result_dir)],
                         settings=self.settings,
+                        body_truncated=card_truncated,
                     )
                     safety_events.append(
                         {
                             "at": _now_iso(),
                             "card_title": card_title,
+                            "card_sha256": card_sha,
                             "decision": verdict["decision"],
                             "risk_level": verdict["risk_level"],
                             "reason": verdict["reason"],
                         }
                     )
                     if verdict["decision"] == "allow":
-                        with self._ui_dispatch_lock():
-                            self.backend.poll_task_slot(conv_id=conv_id, approve_verified_card=True)
+                        with self._ui_dispatch_lock(apply_jitter=False):
+                            try:
+                                self.backend.poll_task_slot(
+                                    conv_id=conv_id,
+                                    approve_verified_card=True,
+                                    expected_card_sha256=card_sha,
+                                )
+                            except TypeError:
+                                self.backend.poll_task_slot(conv_id=conv_id, approve_verified_card=True)
                     else:
                         blocked_by_safety = verdict
                         record["status"] = "needs_human_review"
@@ -794,7 +919,7 @@ class SubagentOrchestrator:
                             record["result"] = content
                             break
                     fallback_txt = str(poll_res.get("last_assistant_text") or "").strip()
-                    if fallback_txt:
+                    if fallback_txt and (saw_in_progress or fallback_txt != baseline_text):
                         record["status"] = "completed_from_ax_fallback"
                         record["result"] = fallback_txt
                         break
@@ -817,7 +942,7 @@ class SubagentOrchestrator:
                     base_commit=wt_info.get("base_commit"),
                 )
                 record["git_diff"] = diff_data
-                if diff_data.get("ok") and not diff_data.get("has_changes") and record["status"] == "completed":
+                if diff_data.get("ok") and not diff_data.get("has_changes"):
                     record["worktree_cleanup"] = cleanup_worktree(
                         wt_info["repo_root"],
                         wt_info["worktree_path"],
@@ -839,6 +964,9 @@ class SubagentOrchestrator:
         run_id_override: Optional[str] = None,
     ) -> Dict[str, Any]:
         run_id = run_id_override or f"gsub-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        rid_err = validate_safe_identifier(run_id, "run_id")
+        if rid_err is not None:
+            return {"ok": False, "code": "INVALID_ARGUMENT", "error": rid_err}
         run_state: Dict[str, Any] = {
             "ok": True,
             "run_id": run_id,
@@ -869,6 +997,7 @@ class SubagentOrchestrator:
                     run_state["finished_at"] = _now_iso()
                 self._snapshot_and_persist(run_state)
                 ev.set()
+                self._prune_finished_in_memory_runs()
 
         th = threading.Thread(target=_runner, name=f"run-{run_id}", daemon=True)
         th.start()
@@ -943,6 +1072,10 @@ class SubagentOrchestrator:
         for idx, t in enumerate(tasks, start=1):
             if not isinstance(t, dict) or not str(t.get("prompt") or "").strip():
                 return {"ok": False, "code": "INVALID_ARGUMENT", "error": f"第 {idx} 个并行子任务的 prompt 不能为空"}
+            if t.get("agent_id") is not None:
+                aid_err = validate_safe_identifier(t.get("agent_id"), f"tasks[{idx}].agent_id")
+                if aid_err is not None:
+                    return {"ok": False, "code": "INVALID_ARGUMENT", "error": aid_err}
             guard = check_recursion_guard(
                 prompt=str(t.get("prompt") or ""),
                 settings=self.settings,
@@ -1103,6 +1236,10 @@ class SubagentOrchestrator:
         """深审专项：固定 Carbon High 多视角并行盲审子代理集群（最多 6 路）。"""
         if not (target or "").strip():
             return {"ok": False, "code": "INVALID_ARGUMENT", "error": "target 不能为空"}
+        if perspectives is not None:
+            if not isinstance(perspectives, list) or not all(isinstance(p, str) for p in perspectives):
+                return {"ok": False, "code": "INVALID_ARGUMENT", "error": "perspectives 必须是字符串数组"}
+            perspectives = [p.strip() for p in perspectives if p.strip()]
         plan = resolve_model_plan(task_type="deep-review", prompt=target, settings=self.settings)
 
         tasks: List[Dict[str, Any]] = []
@@ -1155,6 +1292,10 @@ class SubagentOrchestrator:
         )
 
     def apply_agent_worktree(self, run_id: str, agent_id: str, cleanup: bool = True) -> Dict[str, Any]:
+        for val, fname in ((run_id, "run_id"), (agent_id, "agent_id")):
+            err = validate_safe_identifier(val, fname)
+            if err is not None:
+                return {"ok": False, "code": "INVALID_ARGUMENT", "error": err}
         run_data = self.get_run_status(run_id)
         if not run_data.get("ok") and not run_data.get("agents"):
             return run_data
@@ -1163,6 +1304,8 @@ class SubagentOrchestrator:
                 wt = ag.get("worktree")
                 if not isinstance(wt, dict) or not wt.get("worktree_path"):
                     return {"ok": False, "error": f"子代理 {agent_id} 未关联临时 worktree"}
+                if "/.gemini-subagents/worktrees/" not in str(wt["worktree_path"]).replace("\\", "/"):
+                    return {"ok": False, "code": "INVALID_ARGUMENT", "error": "worktree 路径不符合受管隔离目录规范"}
                 return apply_worktree_changes(
                     repo_root=wt["repo_root"],
                     wt_path=wt["worktree_path"],
@@ -1173,12 +1316,20 @@ class SubagentOrchestrator:
         return {"ok": False, "error": f"在 run_id={run_id} 中未找到 agent_id={agent_id}"}
 
     def clean_agent_worktree(self, run_id: str, agent_id: str) -> Dict[str, Any]:
+        for val, fname in ((run_id, "run_id"), (agent_id, "agent_id")):
+            err = validate_safe_identifier(val, fname)
+            if err is not None:
+                return {"ok": False, "code": "INVALID_ARGUMENT", "error": err}
         run_data = self.get_run_status(run_id)
+        if not run_data.get("ok") and not run_data.get("agents"):
+            return run_data
         for ag in run_data.get("agents", []):
             if ag.get("agent_id") == agent_id:
                 wt = ag.get("worktree")
                 if not isinstance(wt, dict) or not wt.get("worktree_path"):
                     return {"ok": True, "message": "无待清理 worktree"}
+                if "/.gemini-subagents/worktrees/" not in str(wt["worktree_path"]).replace("\\", "/"):
+                    return {"ok": False, "code": "INVALID_ARGUMENT", "error": "worktree 路径不符合受管隔离目录规范"}
                 return cleanup_worktree(
                     repo_root=wt["repo_root"],
                     wt_path=wt["worktree_path"],

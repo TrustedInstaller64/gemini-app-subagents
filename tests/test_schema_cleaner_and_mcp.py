@@ -123,6 +123,33 @@ class TestSchemaCleanerAndMcpServer(unittest.TestCase):
                 st_body = json.loads(st_resp["result"]["content"][0]["text"])
                 self.assertTrue(st_body["ok"])
                 self.assertIsInstance(st_body["runs"], list)
+
+                # F-11: 校验工具 annotations 准确反映副作用
+                tool_map = {t["name"]: t for t in tools}
+                self.assertTrue(tool_map["subagent_status"]["annotations"]["readOnlyHint"])
+                self.assertFalse(tool_map["spawn_code_pair"]["annotations"]["readOnlyHint"])
+
+                # F-11: 非 dict params 不得令服务线程静默崩溃，应返回 -32602
+                bad_params_resp = call_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": ["not-an-object"],
+                    }
+                )
+                self.assertEqual(bad_params_resp["error"]["code"], -32602)
+
+                # F-11: wait_seconds=null 应平滑使用默认值不触发 TypeError
+                null_wait_resp = call_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {"name": "subagent_status", "arguments": {"wait_seconds": None}},
+                    }
+                )
+                self.assertTrue(json.loads(null_wait_resp["result"]["content"][0]["text"])["ok"])
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)

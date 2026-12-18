@@ -15,6 +15,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_ROOT))
 
 from lib.orchestrator import LEAF_MARKER, SubagentOrchestrator
+from lib.safety_gate import compute_card_fingerprint
 from lib.worktree_manager import apply_worktree_changes, collect_worktree_diff, create_isolated_worktree
 
 
@@ -86,10 +87,21 @@ class MockAxBackend:
             }
         return {"ok": True, "code": 0, "model_actual": model_candidates[0] if model_candidates else "Neon"}
 
-    def poll_task_slot(self, conv_id: str, approve_verified_card: bool = False) -> Dict[str, Any]:
+    def poll_task_slot(
+        self,
+        conv_id: str,
+        approve_verified_card: bool = False,
+        expected_card_sha256: str = "",
+    ) -> Dict[str, Any]:
         with self.lock:
             st = self._slot_state.get(conv_id, {})
+            safe_title = '要运行“run_command”吗？'
+            safe_body = f"python3 -m unittest discover -s {st.get('work_dir', '')}"
+            safe_sha = compute_card_fingerprint(safe_title, safe_body)
+
             if approve_verified_card:
+                if expected_card_sha256 and expected_card_sha256 != safe_sha:
+                    return {"ok": True, "in_progress": True, "needs_attention": True, "approved_tool": None}
                 self.approved_cards.append(conv_id)
                 st["card_pending"] = False
                 work_dir = st.get("work_dir", "")
@@ -97,7 +109,8 @@ class MockAxBackend:
                     (Path(work_dir) / "feature.py").write_text("def greet() -> str:\n    return 'hello from neon'\n", encoding="utf-8")
                 rp = st.get("result_path", "")
                 if rp:
-                    Path(rp).write_text("实现完成并通过测试。\nDONE\n", encoding="utf-8")
+                    # 刻意在 DONE 后保留多余尾空行以验证 F-12 精准剥离 DONE
+                    Path(rp).write_text("实现完成并通过测试。\nDONE\n\n", encoding="utf-8")
                 return {"ok": True, "in_progress": False, "needs_attention": False, "approved_tool": "run_command"}
 
             if st.get("card_pending"):
@@ -106,8 +119,9 @@ class MockAxBackend:
                         "ok": True,
                         "in_progress": True,
                         "needs_attention": True,
-                        "confirmation_title": '要运行“run_command”吗？',
-                        "confirmation_body": f"python3 -m unittest discover -s {st.get('work_dir', '')}",
+                        "confirmation_title": safe_title,
+                        "confirmation_body": safe_body,
+                        "confirmation_sha256": safe_sha,
                     }
                 if st["card_mode"] == "dangerous":
                     return {
@@ -208,6 +222,7 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
 
             self.assertEqual(arch_ag["model_target"], "Carbon High")
             self.assertEqual(code_ag["model_target"], "Neon")
+            self.assertEqual(code_ag["result"], "实现完成并通过测试。")
             self.assertEqual(len(backend.approved_cards), 1)
             self.assertFalse((repo_dir / "feature.py").exists())
             self.assertTrue(code_ag["git_diff"]["has_changes"])
@@ -402,6 +417,120 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
             r4 = orch.spawn_review_cluster(target="  ")
             self.assertFalse(r4["ok"])
             self.assertEqual(r4["code"], "INVALID_ARGUMENT")
+            # F-11: perspectives 为字符串而非数组时应直接拒绝
+            r5 = orch.spawn_review_cluster(target="审查", perspectives="security")  # type: ignore[arg-type]
+            self.assertFalse(r5["ok"])
+            self.assertEqual(r5["code"], "INVALID_ARGUMENT")
+
+    def test_f01_run_id_and_agent_id_path_traversal_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            secret = Path(tmp) / "secret_creds.json"
+            secret.write_text(json.dumps({"token": "TOP_SECRET_VALUE"}), encoding="utf-8")
+            state_dir = Path(tmp) / "state"
+            orch = SubagentOrchestrator(settings=self._make_settings(str(state_dir)), backend=MockAxBackend())
+
+            # 绝对路径与 ../ 穿越均不可读取外部任意 JSON 文件
+            r_abs = orch.get_run_status(str(secret.with_suffix("")))
+            self.assertFalse(r_abs["ok"])
+            self.assertEqual(r_abs.get("code"), "INVALID_ARGUMENT")
+            self.assertNotIn("TOP_SECRET_VALUE", json.dumps(r_abs))
+
+            r_rel = orch.get_run_status("../../secret_creds")
+            self.assertFalse(r_rel["ok"])
+            self.assertEqual(r_rel.get("code"), "INVALID_ARGUMENT")
+
+            # 非法 agent_id 禁止用于路径拼接
+            r_aid = orch.spawn_parallel(tasks=[{"agent_id": "../escape", "prompt": "测试"}])
+            self.assertFalse(r_aid["ok"])
+            self.assertEqual(r_aid.get("code"), "INVALID_ARGUMENT")
+
+    def test_f07_chinese_untracked_file_preserved_under_default_quotepath(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mount_root = Path(tmp) / "workspace"
+            repo_dir = mount_root / "cn-repo"
+            _init_temp_git_repo(repo_dir)
+            # 显式强制 Git 默认 core.quotepath=true 复现原始缺陷场景
+            subprocess.run(["git", "config", "core.quotepath", "true"], cwd=str(repo_dir), check=True)
+
+            wt = create_isolated_worktree(str(repo_dir), str(mount_root), "run-cn", "ag-1")
+            self.assertTrue(wt["ok"], msg=str(wt))
+            wt_path = Path(wt["worktree_path"])
+            (wt_path / "中文模块.py").write_text("MSG = '你好世界'\n", encoding="utf-8")
+
+            diff = collect_worktree_diff(str(wt_path), base_commit=wt["base_commit"])
+            self.assertTrue(diff["ok"], msg=str(diff))
+            self.assertTrue(diff["has_changes"])
+            self.assertIn("中文模块.py", diff["untracked_files"])
+            self.assertIn("你好世界", diff["diff"])
+
+            applied = apply_worktree_changes(
+                repo_root=wt["repo_root"],
+                wt_path=wt["worktree_path"],
+                branch_name=wt["branch"],
+                cleanup=True,
+                base_commit=wt["base_commit"],
+            )
+            self.assertTrue(applied["ok"], msg=str(applied))
+            self.assertTrue(applied["applied"])
+            self.assertTrue((repo_dir / "中文模块.py").is_file())
+            self.assertIn("你好世界", (repo_dir / "中文模块.py").read_text(encoding="utf-8"))
+
+    def test_f06_task_poll_ignores_stale_baseline_and_fails_fast_on_missing_slot(self) -> None:
+        class StaleThenLostBackend(MockAxBackend):
+            def __init__(self) -> None:
+                super().__init__(task_card_mode="none")
+                self.polls = 0
+
+            def dispatch_task_slot(self, conv_id: str, mount_dir: str, prompt_file: str, model_candidates: List[str]) -> Dict[str, Any]:
+                return {"ok": True, "code": 0, "model_actual": "Neon", "last_assistant_text": "OK"}
+
+            def poll_task_slot(self, conv_id: str, approve_verified_card: bool = False, expected_card_sha256: str = "") -> Dict[str, Any]:
+                self.polls += 1
+                if self.polls == 1:
+                    # 首次轮询返回上一轮残留的 "OK"，不应被误收为本次结果
+                    return {"ok": True, "conv_found": True, "in_progress": False, "needs_attention": False, "last_assistant_text": "OK"}
+                # 第二次槽位丢失，应立刻失败早退，不可空转超时
+                return {"ok": True, "conv_found": False, "in_progress": False, "needs_attention": False}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mount_root = Path(tmp) / "workspace"
+            repo_dir = mount_root / "repo"
+            _init_temp_git_repo(repo_dir)
+            backend = StaleThenLostBackend()
+            orch = SubagentOrchestrator(settings=self._make_settings(tmp), backend=backend, sleep_fn=lambda _: None)
+            orch.register_pool_slots(str(mount_root), ["sidebar.conversation.slot-0"])
+
+            res = orch.spawn_subagent(
+                prompt="修改功能",
+                task_type="code",
+                mode="task",
+                dir_path=str(repo_dir),
+                writable=True,
+                wait_seconds=10,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["agents"][0]["status"], "failed")
+            self.assertIn("已丢失", res["agents"][0]["error"])
+            self.assertEqual(backend.polls, 2)
+            # F-12: 失败且无改动的临时 worktree 必须已自动回收
+            self.assertTrue(res["agents"][0].get("worktree_cleanup", {}).get("worktree_removed"))
+
+    def test_f08_cli_review_cluster_background_enforces_recursion_guard(self) -> None:
+        cli_bin = str(PLUGIN_ROOT / "bin" / "gemini-subagent")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ)
+            env["GEMINI_SUBAGENT_STATE_DIR"] = tmp
+            env["GEMINI_SUBAGENT_DEPTH"] = "1"
+            cp = subprocess.run(
+                [sys.executable, cli_bin, "review-cluster", "--target", "审查目标", "--background"],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            self.assertNotEqual(cp.returncode, 0)
+            body = json.loads(cp.stdout)
+            self.assertFalse(body["ok"])
+            self.assertEqual(body["code"], "RECURSION_BLOCKED")
 
 
 if __name__ == "__main__":
