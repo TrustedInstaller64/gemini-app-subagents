@@ -124,9 +124,9 @@ bash install.sh
        *（如需填写无空格单文件路径，也可直接填可执行脚本绝对路径 `/Users/YOUR_USERNAME/.gemini/config/plugins/gemini-app-subagents/bin/gemini-subagent-mcp`）*
      - 勾选 **授予完整文件访问权限** → 点击 **继续**。
    - *提示*：也可切换到 `Gemini.app` **任务模式**，直接让内置 `start_mcp_server` 工具帮你自动注册并持久化该本地 MCP；如同时需要 JSON 参考模板可查看 [gemini-local-mcp.example.json](./gemini-app-bundle/gemini-local-mcp.example.json)。
-2. **导入专属编排技能包**
-   - 打开 `Gemini.app` → **技能（Skills）→ 上传/导入技能**
-   - 选择 `~/.gemini/config/plugins/gemini-app-subagents/gemini-app-bundle/gemini-subagent-orchestrator.skill`。
+2. **上传强制编排技能（`SKILL.md`）**
+   - 打开 `Gemini.app` → **技能（Skills）→ 上传技能**
+   - 直接拖放主文件夹 `./gemini-app-bundle/gemini-subagent-orchestrator`（内含严格 `kebab-case` 名称与强制派发宪法的 `SKILL.md`），或选择安装生成的 `~/.gemini/config/plugins/gemini-app-subagents/gemini-app-bundle/gemini-subagent-orchestrator.skill`（压缩包根路径直接为 `SKILL.md`）。
 3. **（可选）预建 6 个任务模式复用槽位**
    - 先在 `Gemini.app` **设置 → 任务 → 关联的文件夹** 添加你的项目顶层父目录，再执行一次：
      ```bash

@@ -84,7 +84,7 @@ cfg = {
 out_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 PY
 
-echo "4/4 打包 Gemini.app 专属技能归档（gemini-subagent-orchestrator.skill）..."
+echo "4/4 打包 Gemini.app 专属技能归档（主文件夹根路径直接包含 SKILL.md）..."
 "$PY_BIN" - "$BUNDLE_DIR" <<'PY'
 import sys, zipfile
 from pathlib import Path
@@ -95,7 +95,8 @@ out_skill = bundle / "gemini-subagent-orchestrator.skill"
 with zipfile.ZipFile(out_skill, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     for f in sorted(src_dir.rglob("*")):
         if f.is_file():
-            zf.write(f, f.relative_to(bundle))
+            # 以 src_dir 为根打包，使压缩包主文件夹根路径直接为 SKILL.md，满足 Gemini.app 上传校验
+            zf.write(f, f.relative_to(src_dir))
 print(f"✓ 已生成技能包: {out_skill}")
 PY
 
@@ -107,7 +108,8 @@ echo "      - 说明: Gemini.app 内部自派生多路隔离上下文子代理�
 echo "      - 命令: $PY_BIN $PLUGIN_DIR/bin/gemini-subagent-mcp"
 echo "        （备选单文件路径: $PLUGIN_DIR/bin/gemini-subagent-mcp）"
 echo "      - 勾选「授予完整文件访问权限」→ 点击「继续」（备用 JSON 参考已同步生成于 $BUNDLE_DIR/gemini-local-mcp.json）"
-echo "   2. 打开 Gemini.app → 技能（Skills）→ 上传/导入技能："
-echo "      选择文件: $BUNDLE_DIR/gemini-subagent-orchestrator.skill"
+echo "   2. 打开 Gemini.app → 技能（Skills）→ 上传技能（拖放或选择文件/文件夹）："
+echo "      选择主文件夹: $BUNDLE_DIR/gemini-subagent-orchestrator （内含 kebab-case 强制版 SKILL.md）"
+echo "      或直接选择打包文件: $BUNDLE_DIR/gemini-subagent-orchestrator.skill"
 echo "   3. （可选）为常用项目父目录预建 6 个任务复用槽位："
 echo "      gemini-subagent prepare-pool --dir ~/你的项目父目录 --count 6"

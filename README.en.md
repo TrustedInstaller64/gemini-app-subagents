@@ -78,7 +78,7 @@ bash install.sh
      ```
      *(Alternatively, pass the single executable script path directly: `/Users/YOUR_USERNAME/.gemini/config/plugins/gemini-app-subagents/bin/gemini-subagent-mcp`)*
    - Check **Grant full file access** → click **Continue**.
-3. **Import Orchestrator Skill in `Gemini.app`**: **Skills → Import / Upload Skill** → select `~/.gemini/config/plugins/gemini-app-subagents/gemini-app-bundle/gemini-subagent-orchestrator.skill`.
+3. **Upload Mandatory Orchestrator Skill in `Gemini.app`**: **Skills → Upload Skill** → drag and drop the folder `./gemini-app-bundle/gemini-subagent-orchestrator` (containing the `kebab-case` `SKILL.md` at its root) or select `~/.gemini/config/plugins/gemini-app-subagents/gemini-app-bundle/gemini-subagent-orchestrator.skill`.
 4. *(Optional, for Task mode concurrency)* Add your parent projects folder in `Gemini.app` **Settings → Tasks → Connected folders**, then pre-warm 6 slots:
    ```bash
    gemini-subagent prepare-pool --dir ~/Projects --count 6

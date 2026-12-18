@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -156,6 +157,26 @@ class TestSchemaCleanerAndMcpServer(unittest.TestCase):
                 for pipe in (proc.stdin, proc.stdout, proc.stderr):
                     if pipe is not None:
                         pipe.close()
+
+    def test_skill_md_frontmatter_kebab_case_and_mandatory_policy(self) -> None:
+        skill_md = PLUGIN_ROOT / "gemini-app-bundle" / "gemini-subagent-orchestrator" / "SKILL.md"
+        self.assertTrue(skill_md.is_file(), "主文件夹内必须存在 SKILL.md")
+        raw = skill_md.read_text(encoding="utf-8")
+        m = re.match(r"^---\n(.*?)\n---\n", raw, re.DOTALL)
+        self.assertIsNotNone(m, "SKILL.md 缺少合法 YAML frontmatter")
+        fm = m.group(1) if m else ""
+
+        m_name = re.search(r"^name:\s*([a-z0-9-]+)\s*$", fm, re.MULTILINE)
+        self.assertIsNotNone(m_name, f"SKILL.md name 必须为单行 kebab-case: {fm}")
+        assert m_name is not None
+        self.assertRegex(m_name.group(1), r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+        m_desc = re.search(r"^description:\s*(.+)$", fm, re.MULTILINE)
+        self.assertIsNotNone(m_desc, "SKILL.md 缺少单行 description")
+        assert m_desc is not None
+        self.assertNotIn(m_desc.group(1).strip(), (">-", ">", "|", "|-"))
+        self.assertIn("MANDATORY", raw)
+        self.assertIn("[GEMINI-SUBAGENT-LEAF", raw)
 
 
 if __name__ == "__main__":
