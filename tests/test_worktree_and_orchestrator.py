@@ -532,6 +532,50 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
             self.assertFalse(body["ok"])
             self.assertEqual(body["code"], "RECURSION_BLOCKED")
 
+    def test_r02_worktree_agent_cannot_auto_approve_writes_to_origin_or_sibling_repo(self) -> None:
+        class CrossRepoWriteBackend(MockAxBackend):
+            def __init__(self, target_file: str) -> None:
+                super().__init__(task_card_mode="custom")
+                self.target_file = target_file
+
+            def poll_task_slot(self, conv_id: str, approve_verified_card: bool = False, expected_card_sha256: str = "") -> Dict[str, Any]:
+                return {
+                    "ok": True,
+                    "conv_found": True,
+                    "in_progress": True,
+                    "needs_attention": True,
+                    "confirmation_title": '要运行“write_to_file”吗？',
+                    "confirmation_body": f"Target: {self.target_file}",
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mount_root = Path(tmp) / "Projects"
+            repo_dir = mount_root / "demo-repo"
+            sibling_dir = mount_root / "sibling-repo"
+            sibling_dir.mkdir(parents=True, exist_ok=True)
+            _init_temp_git_repo(repo_dir)
+
+            for escape_target in (str(repo_dir / "prod.py"), str(sibling_dir / "secret.py")):
+                backend = CrossRepoWriteBackend(escape_target)
+                orch = SubagentOrchestrator(
+                    settings=self._make_settings(str(Path(tmp) / "state")),
+                    backend=backend,
+                    sleep_fn=lambda _: None,
+                )
+                orch.register_pool_slots(str(mount_root), ["sidebar.conversation.slot-0"])
+                res = orch.spawn_subagent(
+                    prompt="修改文件",
+                    task_type="code",
+                    mode="task",
+                    dir_path=str(repo_dir),
+                    writable=True,
+                    wait_seconds=10,
+                )
+                self.assertFalse(res["ok"], msg=f"should block cross-repo/origin write: {escape_target}")
+                self.assertEqual(res["agents"][0]["status"], "needs_human_review")
+                self.assertEqual(res["agents"][0]["safety_block"]["matched_rule"], "outside_workspace")
+                self.assertEqual(backend.approved_cards, [])
+
 
 if __name__ == "__main__":
     unittest.main()

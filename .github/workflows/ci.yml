@@ -24,9 +24,11 @@ jobs:
           git init --object-format=sha256 -b main .
           git remote add origin "${SERVER_URL}/${REPO_SLUG}.git"
           AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')"
+          echo "::add-mask::${AUTH_B64}"
           git -c "http.${SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
               -c protocol.version=2 \
               fetch --no-tags --prune --depth=1 origin "+${TARGET_SHA}:refs/remotes/origin/ci"
+          unset AUTH_B64 GH_TOKEN
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse --show-object-format)" = "sha256"
           git rev-parse HEAD

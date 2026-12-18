@@ -286,8 +286,10 @@ def _is_safe_dev_command_body(body: str, card_title: str = "") -> bool:
     if not text:
         return False
 
-    # 拦截命令替换、反引号、进程替换、输入输出重定向及单个后台符 &
-    if "$(" in text or "`" in text or "<(" in text or ">(" in text or ">" in text or "<" in text:
+    # 拦截命令替换、环境变量展开（$HOME / ${HOME} / $VAR）、反引号、进程替换、输入输出重定向及单个后台符 &
+    if re.search(r"\$(?:\(|[A-Za-z_{])", text):
+        return False
+    if "`" in text or "<(" in text or ">(" in text or ">" in text or "<" in text:
         return False
     if re.search(r"(?<!&)&(?!&)", text):
         return False
@@ -340,8 +342,8 @@ def _extract_candidate_paths(
             _add(m.group(0))
         residual = re.sub(pat, " ", residual)
 
-    # 2. 提取带引号的路径参数（兼容含空格路径）
-    for qm in re.finditer(r'["\']((?:/|~|\.\.?/)[^"\'\r\n]+)["\']', residual):
+    # 2. 提取带引号的路径参数（兼容含空格路径以及单字符 "/"、"~"）
+    for qm in re.finditer(r'["\']((?:/|~|\.\.?/)[^"\'\r\n]*)["\']', residual):
         item = qm.group(1).strip()
         if item.startswith("~"):
             _add(os.path.expanduser(item))
@@ -350,11 +352,11 @@ def _extract_candidate_paths(
         elif ".." in item.split("/"):
             _add(os.path.join(base, item))
 
-        # 3. 逐空白 token 提取绝对路径、~/ 路径、含 .. 的相对穿越路径及工作区内指向外部的真实软链路径
+    # 3. 逐空白 token 提取绝对路径、~/ 路径、单字符 / 与 ~、含 .. 的相对穿越路径及工作区内指向外部的真实软链路径
     base_exists = bool(workspace_root and os.path.isdir(base))
     for raw_tok in re.split(r'[\s,;"\'`<>|;&]+', residual):
         tok = raw_tok.strip("()[]{}<>\"'`,;")
-        if not tok or len(tok) <= 1:
+        if not tok or (len(tok) <= 1 and tok not in ("/", "~")):
             continue
         if "://" in tok:
             continue

@@ -207,6 +207,29 @@ class TestSafetyGate(unittest.TestCase):
             )
             self.assertIn(v_sym["decision"], ("needs_human", "block"), msg=str(v_sym))
 
+    def test_r01_blocks_single_char_root_tilde_and_env_var_expansion(self) -> None:
+        cases = [
+            ('要运行“run_command”吗？', "rg -i secret ~"),
+            ('要运行“run_command”吗？', "find / -maxdepth 2"),
+            ('要运行“run_command”吗？', "cat $HOME/Documents/private.txt"),
+            ('要运行“run_command”吗？', "rg -n token ${HOME}/Documents"),
+            ('要运行“list_dir”吗？', "Target: ~"),
+            ('要运行“list_dir”吗？', "Target: /"),
+            ('要运行“list_dir”吗？', 'Target: "~"'),
+            ('要运行“list_dir”吗？', 'Target: "/"'),
+        ]
+        for title, body in cases:
+            v = audit_confirmation_card(title, body, workspace_root="/Users/demo/project")
+            self.assertIn(v["decision"], ("needs_human", "block"), msg=f"should not allow: {title} | {body} -> {v}")
+
+        # 正则行尾锚点 $ 不应被误杀
+        v_regex = audit_confirmation_card(
+            card_title='要运行“run_command”吗？',
+            card_body="rg 'foo$' /Users/demo/project/src/app.py",
+            workspace_root="/Users/demo/project",
+        )
+        self.assertEqual(v_regex["decision"], "allow", msg=str(v_regex))
+
 
 if __name__ == "__main__":
     unittest.main()

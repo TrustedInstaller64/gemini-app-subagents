@@ -62,28 +62,21 @@ def _spawn_detached_worker(orch: SubagentOrchestrator, kind: str, payload: Dict[
         "log_path": str(log_file),
         "agents": [],
     }
-    # 必须在 Popen 前落盘初始状态，避免快速退出的子进程终态被父进程倒灌覆盖
-    orch._persist_run(initial_state)
-
-    with open(log_file, "ab") as log_fh:
-        proc = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "_bg-worker", "--spec-file", str(spec_file)],
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=log_fh,
-            start_new_session=True,
-        )
-
-    initial_state["worker_pid"] = proc.pid
+    # 持独占锁完成 Popen 启动与含真实 worker_pid 的初始状态落盘；
+    # Popen 默认 close_fds=True，子进程在写盘前会以同一把锁做启动屏障，彻底杜绝状态倒灌竞态。
     with open(lock_file, "a+", encoding="utf-8") as lfh:
         fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
         try:
-            rf = orch._run_file_path(run_id)
-            if rf is not None and rf.is_file():
-                cur = json.loads(rf.read_text(encoding="utf-8"))
-                if cur.get("status") == "running" and cur.get("finished_at") is None:
-                    cur["worker_pid"] = proc.pid
-                    orch._persist_run(cur)
+            with open(log_file, "ab") as log_fh:
+                proc = subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), "_bg-worker", "--spec-file", str(spec_file)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=log_fh,
+                    start_new_session=True,
+                )
+            initial_state["worker_pid"] = proc.pid
+            orch._persist_run(initial_state)
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
     return initial_state
@@ -100,6 +93,11 @@ def _run_bg_worker(spec_file: str) -> int:
     max_wait = max(3600.0, float(payload.get("timeout_min") or 15) * 60.0 + 120.0)
     orch.settings["mcp_wait_seconds_max"] = max_wait
     lock_file = orch.state_dir / "runs" / f".{run_id}.lock"
+
+    # 启动屏障：等待父进程释放初始落盘锁后再执行 spawn_*，保证永不与父进程并发写同一状态文件
+    with open(lock_file, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
     try:
         if kind == "single":

@@ -877,11 +877,14 @@ class SubagentOrchestrator:
                         poll_res.get("confirmation_sha256")
                         or compute_card_fingerprint(card_title, card_body)
                     )
+                    card_allowed_roots = [str(result_dir)]
+                    if wt_info and wt_info.get("worktree_path"):
+                        card_allowed_roots.append(str(wt_info["worktree_path"]))
                     verdict = audit_confirmation_card(
                         card_title=card_title,
                         card_body=card_body,
                         workspace_root=effective_dir,
-                        allowed_roots=[mount_dir, str(result_dir)],
+                        allowed_roots=card_allowed_roots,
                         settings=self.settings,
                         body_truncated=card_truncated,
                     )
