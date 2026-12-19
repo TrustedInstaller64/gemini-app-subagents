@@ -11,31 +11,31 @@
   "model_routing": {
     "deep-research": {
       "primary": "Carbon High",
-      "fallbacks": ["Carbon", "Neon"],
-      "description": "深度调研固定 Carbon High"
+      "fallbacks": ["Neon High", "Carbon", "Neon"],
+      "description": "深度调研固定 Carbon High（回退 Neon High）"
     },
     "code": {
-      "primary": "Neon",
-      "fallbacks": ["Carbon High", "Carbon"],
+      "primary": "Neon High",
+      "fallbacks": ["Neon", "Carbon High", "Carbon"],
       "arch_advisor": "Carbon High",
-      "arch_advisor_fallbacks": ["Carbon"],
-      "description": "代码实现固定 Neon，配套 Carbon High 前置架构指导"
+      "arch_advisor_fallbacks": ["Neon High", "Carbon"],
+      "description": "代码实现固定 Neon High（任务模式自动匹配 Neon），配套 Carbon High 前置架构指导"
     },
     "deep-review": {
       "primary": "Carbon High",
-      "fallbacks": ["Carbon"],
+      "fallbacks": ["Neon High", "Carbon"],
       "cluster_size": 3,
-      "description": "深度审核固定 Carbon 子代理集群"
+      "description": "深度审核固定 Carbon High 子代理集群"
     },
     "writing": {
       "primary": "Hydrogen",
-      "fallbacks": ["Carbon"],
+      "fallbacks": ["Carbon High", "Carbon", "Neon"],
       "description": "文档、降 AIGC 率、自然语言表述固定 Hydrogen"
     },
     "general": {
-      "primary": "Neon",
-      "fallbacks": ["Carbon High", "Carbon"],
-      "description": "其余任务默认激进高思考深度（Neon / Carbon High）"
+      "primary": "Neon High",
+      "fallbacks": ["Carbon High", "Neon", "Carbon"],
+      "description": "其余任务默认激进高思考深度（Neon High / Carbon High）"
     }
   },
   "safety_gate": {

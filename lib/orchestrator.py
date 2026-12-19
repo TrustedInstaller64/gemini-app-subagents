@@ -269,8 +269,17 @@ class SubprocessAxBackend:
             "error": (cp.stderr or raw or f"AX 助手退出码 {cp.returncode}").strip(),
         }
 
-    def check(self) -> Dict[str, Any]:
-        return self._exec(["check"], timeout_sec=15.0)
+    def check(self, ensure_running: bool = False) -> Dict[str, Any]:
+        args = ["check"]
+        if ensure_running:
+            args.append("--ensure-running")
+        return self._exec(args, timeout_sec=20.0 if ensure_running else 15.0)
+
+    def test_model_match(self, actual: str, target: str, task_mode: bool = False) -> Dict[str, Any]:
+        args = ["test-model-match", "--actual", actual, "--target", target]
+        if task_mode:
+            args.append("--task-mode")
+        return self._exec(args, timeout_sec=10.0)
 
     def run_temp_chat(
         self,
@@ -278,6 +287,7 @@ class SubprocessAxBackend:
         model_candidates: List[str],
         timeout_sec: float,
         close_window: bool = True,
+        no_auto_launch: bool = False,
     ) -> Dict[str, Any]:
         args = [
             "run-temp-chat",
@@ -290,6 +300,66 @@ class SubprocessAxBackend:
             args.extend(["--model", ",".join(model_candidates)])
         if close_window:
             args.append("--close-window")
+        if no_auto_launch:
+            args.append("--no-auto-launch")
+        return self._exec(args, timeout_sec=timeout_sec + 30.0)
+
+    def run_deep_research(
+        self,
+        phase: str = "auto",
+        prompt_file: str = "",
+        conv_id: str = "",
+        edit_prompt_file: str = "",
+        model_candidates: Optional[List[str]] = None,
+        timeout_sec: float = 900.0,
+        close_window: bool = False,
+        no_auto_launch: bool = False,
+    ) -> Dict[str, Any]:
+        args = [
+            "run-deep-research",
+            "--phase",
+            phase,
+            "--timeout-sec",
+            str(int(max(30, timeout_sec))),
+        ]
+        if prompt_file:
+            args.extend(["--prompt-file", prompt_file])
+        if conv_id:
+            args.extend(["--conv-id", conv_id])
+        if edit_prompt_file:
+            args.extend(["--edit-prompt-file", edit_prompt_file])
+        if model_candidates:
+            args.extend(["--model", ",".join(model_candidates)])
+        if close_window:
+            args.append("--close-window")
+        if no_auto_launch:
+            args.append("--no-auto-launch")
+        return self._exec(args, timeout_sec=timeout_sec + 60.0)
+
+    def run_canvas(
+        self,
+        prompt_file: str,
+        model_candidates: Optional[List[str]] = None,
+        prefer_code: bool = True,
+        timeout_sec: float = 300.0,
+        close_window: bool = True,
+        no_auto_launch: bool = False,
+    ) -> Dict[str, Any]:
+        args = [
+            "run-canvas",
+            "--prompt-file",
+            prompt_file,
+            "--timeout-sec",
+            str(int(max(15, timeout_sec))),
+        ]
+        if model_candidates:
+            args.extend(["--model", ",".join(model_candidates)])
+        if not prefer_code:
+            args.append("--no-prefer-code")
+        if close_window:
+            args.append("--close-window")
+        if no_auto_launch:
+            args.append("--no-auto-launch")
         return self._exec(args, timeout_sec=timeout_sec + 30.0)
 
     def prepare_task_pool(self, mount_dir: str, count: int = 6) -> Dict[str, Any]:

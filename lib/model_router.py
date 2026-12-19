@@ -1,11 +1,11 @@
-"""五档激进模型选档路由器。
+"""五档激进模型选档路由器与精确思考档位匹配器。
 
 路由宪法：
-1. deep-research（深度调研） -> 固定 Carbon High
-2. code（代码实现/重构/修复） -> 固定 Neon，并默认搭配 Carbon High 做前置架构指导
-3. deep-review（深度审核/盲审集群） -> 固定 Carbon High 子代理集群
+1. deep-research（深度调研） -> 固定 Carbon High（回退 Neon High / Carbon / Neon）
+2. code（代码实现/重构/修复） -> 固定 Neon High（任务模式自动匹配 Neon），并默认搭配 Carbon High 做前置架构指导
+3. deep-review（深度审核/盲审集群） -> 固定 Carbon High 子代理集群（回退 Neon High / Carbon）
 4. writing / low-aigc / doc（文档、降 AIGC 率、自然语言表述） -> 固定 Hydrogen
-5. general（其余未显式归类任务） -> 激进高配策略，默认 Neon（回退 Carbon High）
+5. general（其余未显式归类任务） -> 激进高配策略，默认 Neon High（回退 Carbon High / Neon / Carbon）
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SETTINGS_PATH = PLUGIN_ROOT / "config" / "settings.json"
@@ -21,33 +21,92 @@ DEFAULT_SETTINGS_PATH = PLUGIN_ROOT / "config" / "settings.json"
 DEFAULT_ROUTING: Dict[str, Dict[str, Any]] = {
     "deep-research": {
         "primary": "Carbon High",
-        "fallbacks": ["Carbon", "Neon"],
-        "description": "深度调研固定 Carbon High",
+        "fallbacks": ["Neon High", "Carbon", "Neon"],
+        "description": "深度调研固定 Carbon High（回退 Neon High）",
     },
     "code": {
-        "primary": "Neon",
-        "fallbacks": ["Carbon High", "Carbon"],
+        "primary": "Neon High",
+        "fallbacks": ["Neon", "Carbon High", "Carbon"],
         "arch_advisor": "Carbon High",
-        "arch_advisor_fallbacks": ["Carbon"],
-        "description": "代码实现固定 Neon，配套 Carbon High 前置架构指导",
+        "arch_advisor_fallbacks": ["Neon High", "Carbon"],
+        "description": "代码实现固定 Neon High（任务模式自动匹配 Neon），配套 Carbon High 前置架构指导",
     },
     "deep-review": {
         "primary": "Carbon High",
-        "fallbacks": ["Carbon"],
+        "fallbacks": ["Neon High", "Carbon"],
         "cluster_size": 3,
-        "description": "深度审核固定 Carbon 子代理集群",
+        "description": "深度审核固定 Carbon High 子代理集群",
     },
     "writing": {
         "primary": "Hydrogen",
-        "fallbacks": ["Carbon"],
+        "fallbacks": ["Carbon High", "Carbon", "Neon"],
         "description": "文档、降 AIGC 率、自然语言表述固定 Hydrogen",
     },
     "general": {
-        "primary": "Neon",
-        "fallbacks": ["Carbon High", "Carbon"],
-        "description": "其余任务默认激进高思考深度（Neon / Carbon High）",
+        "primary": "Neon High",
+        "fallbacks": ["Carbon High", "Neon", "Carbon"],
+        "description": "其余任务默认激进高思考深度（Neon High / Carbon High）",
     },
 }
+
+_ZH_TIER_MAP: List[Tuple[str, str]] = [
+    ("极高", " xhigh "),
+    ("超高", " xhigh "),
+    ("最高", " xhigh "),
+    ("高", " high "),
+    ("中", " medium "),
+    ("低", " low "),
+    ("标准", " low "),
+    ("自动", " auto "),
+]
+_KNOWN_FAMILIES = {"carbon", "neon", "hydrogen", "auto", "pro", "flash", "ultra"}
+
+
+def parse_model_spec(raw: str) -> Tuple[str, str]:
+    """解析模型名称为 `(family, tier)` 结构化元组，与 Swift `parseModelSpec` 完全同构。"""
+    s = (raw or "").strip().lower()
+    for zh, en in _ZH_TIER_MAP:
+        s = s.replace(zh, en)
+    tokens = [tok for tok in re.split(r"[\s\-_/()\[\]（）·,:，]+", s) if tok]
+    if not tokens:
+        return ("", "default")
+
+    family = ""
+    for tok in tokens:
+        if tok in _KNOWN_FAMILIES:
+            family = tok
+            break
+    if not family:
+        family = tokens[0]
+
+    tier = "default"
+    for tok in tokens:
+        if tok in ("xhigh", "extra"):
+            tier = "xhigh"
+            break
+        if tok == "high":
+            tier = "high"
+            break
+        if tok in ("medium", "med"):
+            tier = "medium"
+            break
+        if tok in ("low", "standard", "base"):
+            tier = "low"
+            break
+    return (family, tier)
+
+
+def model_matches_target(actual: str, target: str, is_task_mode: bool = False) -> bool:
+    """精确模型族 + 思考档位匹配（与 Swift `modelMatchesTarget` 完全同构）。"""
+    a_fam, a_tier = parse_model_spec(actual)
+    t_fam, t_tier = parse_model_spec(target)
+    if not a_fam or not t_fam or a_fam != t_fam:
+        return False
+    if is_task_mode or t_fam == "auto":
+        return True
+    if t_tier in ("high", "medium", "xhigh"):
+        return a_tier == t_tier
+    return a_tier in ("default", "low")
 
 TYPE_ALIASES: Dict[str, str] = {
     "deep-research": "deep-research",
@@ -232,13 +291,13 @@ def resolve_model_plan(
         fallbacks: List[str] = [m for m in rule.get("fallbacks", []) if m.lower() != override.lower()]
         reason = f"显式指定模型 {override}（任务归类: {canonical}）"
     else:
-        primary = str(rule.get("primary") or "Neon")
+        primary = str(rule.get("primary") or "Neon High")
         fallbacks = [str(m) for m in rule.get("fallbacks", [])]
         reason = str(rule.get("description") or f"按 {canonical} 规则自动选择 {primary}")
 
     need_arch = (canonical == "code") if with_arch_guide is None else bool(with_arch_guide)
     arch_advisor = str(rule.get("arch_advisor") or "Carbon High") if need_arch else ""
-    arch_fallbacks = [str(m) for m in rule.get("arch_advisor_fallbacks", ["Carbon"])] if need_arch else []
+    arch_fallbacks = [str(m) for m in rule.get("arch_advisor_fallbacks", ["Neon High", "Carbon"])] if need_arch else []
 
     return {
         "task_type": canonical,

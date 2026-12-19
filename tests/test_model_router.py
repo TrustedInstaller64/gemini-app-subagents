@@ -1,11 +1,21 @@
+import json
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_ROOT))
 
-from lib.model_router import classify_task_type, infer_execution_mode, resolve_model_plan
+from lib.model_router import (
+    classify_task_type,
+    infer_execution_mode,
+    model_matches_target,
+    parse_model_spec,
+    resolve_model_plan,
+)
 
 
 class TestModelRouter(unittest.TestCase):
@@ -13,19 +23,24 @@ class TestModelRouter(unittest.TestCase):
         plan = resolve_model_plan(task_type="deep-research", prompt="交叉核验 2026 年浏览器引擎安全机制")
         self.assertEqual(plan["task_type"], "deep-research")
         self.assertEqual(plan["primary"], "Carbon High")
+        self.assertIn("Neon High", plan["fallbacks"])
         self.assertFalse(plan["requires_arch_advisor"])
 
-    def test_code_fixed_neon_with_carbon_arch_advisor(self) -> None:
+    def test_code_fixed_neon_high_with_carbon_arch_advisor(self) -> None:
         plan = resolve_model_plan(task_type="code", prompt="实现异步连接池并补全单元测试")
         self.assertEqual(plan["task_type"], "code")
-        self.assertEqual(plan["primary"], "Neon")
+        self.assertEqual(plan["primary"], "Neon High")
+        self.assertIn("Neon", plan["fallbacks"])
+        self.assertIn("Carbon High", plan["fallbacks"])
         self.assertTrue(plan["requires_arch_advisor"])
         self.assertEqual(plan["arch_advisor"], "Carbon High")
+        self.assertIn("Neon High", plan["arch_advisor_chain"])
 
     def test_deep_review_fixed_carbon_high(self) -> None:
         plan = resolve_model_plan(task_type="deep-review", prompt="盲审支付网关状态机 PR")
         self.assertEqual(plan["task_type"], "deep-review")
         self.assertEqual(plan["primary"], "Carbon High")
+        self.assertIn("Neon High", plan["fallbacks"])
 
     def test_writing_and_low_aigc_fixed_hydrogen(self) -> None:
         for prompt in [
@@ -40,8 +55,9 @@ class TestModelRouter(unittest.TestCase):
     def test_general_aggressive_high_tier_default(self) -> None:
         plan = resolve_model_plan(task_type="auto", prompt="帮我设计一个复杂分布式共识算法的数学直觉推导")
         self.assertEqual(plan["task_type"], "general")
-        self.assertEqual(plan["primary"], "Neon")
+        self.assertEqual(plan["primary"], "Neon High")
         self.assertIn("Carbon High", plan["fallbacks"])
+        self.assertIn("Neon", plan["fallbacks"])
 
     def test_explicit_model_override(self) -> None:
         plan = resolve_model_plan(task_type="writing", prompt="润色", explicit_model="Carbon High")
@@ -54,6 +70,93 @@ class TestModelRouter(unittest.TestCase):
         self.assertEqual(infer_execution_mode("auto", "writing", "", False, "降AI率润色"), "chat")
         self.assertEqual(infer_execution_mode("auto", "code", "/tmp/repo", False, "重构模块"), "task")
         self.assertEqual(infer_execution_mode("auto", "general", "/tmp/repo", True, "修改配置"), "task")
+
+    def test_parse_model_spec_and_exact_tier_matching(self) -> None:
+        self.assertEqual(parse_model_spec("Carbon 高"), ("carbon", "high"))
+        self.assertEqual(parse_model_spec("Carbon High"), ("carbon", "high"))
+        self.assertEqual(parse_model_spec("Carbon"), ("carbon", "default"))
+        self.assertEqual(parse_model_spec("Carbon 标准"), ("carbon", "low"))
+        self.assertEqual(parse_model_spec("Neon 极高"), ("neon", "xhigh"))
+        self.assertEqual(parse_model_spec("Hydrogen"), ("hydrogen", "default"))
+        self.assertEqual(parse_model_spec("自动"), ("auto", "default"))
+        self.assertEqual(parse_model_spec(""), ("", "default"))
+
+        # 对话模式：高思考档绝不误匹配标准/低档，标准档绝不误匹配高思考档
+        self.assertFalse(model_matches_target("Carbon 高", "Carbon", is_task_mode=False))
+        self.assertTrue(model_matches_target("Carbon 高", "Carbon High", is_task_mode=False))
+        self.assertFalse(model_matches_target("Carbon", "Carbon High", is_task_mode=False))
+        self.assertTrue(model_matches_target("Carbon 低", "Carbon", is_task_mode=False))
+        self.assertTrue(model_matches_target("Carbon", "Carbon 低", is_task_mode=False))
+        self.assertFalse(model_matches_target("Neon 高", "Neon", is_task_mode=False))
+        self.assertTrue(model_matches_target("Neon 高", "Neon High", is_task_mode=False))
+        self.assertFalse(model_matches_target("Neon 高", "Carbon High", is_task_mode=False))
+        self.assertTrue(model_matches_target("Auto", "自动", is_task_mode=False))
+
+        # 任务模式：服务端固定 think=1，family 一致即匹配
+        self.assertTrue(model_matches_target("Carbon 高", "Carbon", is_task_mode=True))
+        self.assertTrue(model_matches_target("Carbon", "Carbon High", is_task_mode=True))
+        self.assertTrue(model_matches_target("Neon", "Neon High", is_task_mode=True))
+        self.assertFalse(model_matches_target("Neon", "Carbon High", is_task_mode=True))
+
+    def test_swift_helper_model_match_and_cli_surface(self) -> None:
+        if not shutil.which("swiftc"):
+            self.skipTest("当前环境未安装 swiftc")
+
+        swift_src = PLUGIN_ROOT / "src" / "ax_subagent_helper.swift"
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(tmp) / "gemini-ax-subagent-ut"
+            cp_build = subprocess.run(
+                [
+                    "swiftc",
+                    "-O",
+                    "-warnings-as-errors",
+                    "-framework",
+                    "Cocoa",
+                    "-framework",
+                    "ApplicationServices",
+                    str(swift_src),
+                    "-o",
+                    str(bin_path),
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(cp_build.returncode, 0, msg=cp_build.stderr)
+
+            cp_help = subprocess.run([str(bin_path), "--help"], text=True, capture_output=True, check=True)
+            help_data = json.loads(cp_help.stdout)
+            self.assertTrue(help_data["ok"])
+            for subcmd in ("run-deep-research", "run-canvas", "test-model-match"):
+                self.assertIn(subcmd, help_data["message"])
+
+            cases = [
+                ("Carbon 高", "Carbon", False, False),
+                ("Carbon 高", "Carbon High", False, True),
+                ("Carbon 高", "Carbon", True, True),
+                ("Carbon", "Carbon High", False, False),
+                ("Carbon", "Carbon 低", False, True),
+                ("Neon 高", "Neon", False, False),
+                ("Neon 高", "Neon High", False, True),
+                ("Neon", "Neon High", True, True),
+                ("Neon 高", "Carbon High", True, False),
+            ]
+            for actual, target, task_mode, expected in cases:
+                cmd = [str(bin_path), "test-model-match", "--actual", actual, "--target", target]
+                if task_mode:
+                    cmd.append("--task-mode")
+                cp = subprocess.run(cmd, text=True, capture_output=True, check=True)
+                data = json.loads(cp.stdout)
+                self.assertTrue(data["ok"])
+                self.assertEqual(
+                    data["model_matched"],
+                    expected,
+                    msg=f"Swift mismatch for actual={actual!r} target={target!r} task_mode={task_mode}",
+                )
+                self.assertEqual(
+                    data["model_matched"],
+                    model_matches_target(actual, target, is_task_mode=task_mode),
+                    msg=f"Python/Swift divergence for actual={actual!r} target={target!r} task_mode={task_mode}",
+                )
 
 
 if __name__ == "__main__":

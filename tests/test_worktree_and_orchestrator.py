@@ -221,7 +221,7 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
             arch_ag, code_ag = res["agents"][0], res["agents"][1]
 
             self.assertEqual(arch_ag["model_target"], "Carbon High")
-            self.assertEqual(code_ag["model_target"], "Neon")
+            self.assertEqual(code_ag["model_target"], "Neon High")
             self.assertEqual(code_ag["result"], "实现完成并通过测试。")
             self.assertEqual(len(backend.approved_cards), 1)
             self.assertFalse((repo_dir / "feature.py").exists())
@@ -654,6 +654,171 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
             self.assertFalse(r_task["ok"], msg=str(r_task))
             self.assertEqual(r_task["agents"][0]["status"], "failed")
             self.assertTrue(r_task["agents"][0].get("rate_limited"))
+
+    def test_subprocess_ax_backend_new_subcommands_and_offload_compat(self) -> None:
+        from lib.orchestrator import SubprocessAxBackend
+        from lib.safety_gate import audit_confirmation_card
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "shared_state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            fake_ax = Path(tmp) / "fake_ax.py"
+            fake_ax.write_text(
+                "\n".join(
+                    [
+                        f"#!{sys.executable}",
+                        "import json, sys",
+                        "print(json.dumps({'ok': True, 'code': 0, 'argv': sys.argv[1:]}))",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            fake_ax.chmod(fake_ax.stat().st_mode | stat.S_IEXEC)
+
+            backend = SubprocessAxBackend(ax_bin=fake_ax, state_dir=state_dir)
+
+            r_chk = backend.check(ensure_running=True)
+            self.assertEqual(r_chk["argv"], ["check", "--ensure-running"])
+
+            r_mm = backend.test_model_match("Carbon 高", "Carbon", task_mode=True)
+            self.assertEqual(
+                r_mm["argv"],
+                ["test-model-match", "--actual", "Carbon 高", "--target", "Carbon", "--task-mode"],
+            )
+
+            r_tc = backend.run_temp_chat("/tmp/p.txt", ["Neon High", "Carbon High"], 60, close_window=True, no_auto_launch=True)
+            self.assertIn("--no-auto-launch", r_tc["argv"])
+            self.assertIn("--close-window", r_tc["argv"])
+
+            r_dr_plan = backend.run_deep_research(
+                phase="plan",
+                prompt_file="/tmp/dr.txt",
+                model_candidates=["Carbon High", "Neon High"],
+                timeout_sec=180,
+                close_window=False,
+                no_auto_launch=True,
+            )
+            self.assertEqual(
+                r_dr_plan["argv"],
+                [
+                    "run-deep-research",
+                    "--phase",
+                    "plan",
+                    "--timeout-sec",
+                    "180",
+                    "--prompt-file",
+                    "/tmp/dr.txt",
+                    "--model",
+                    "Carbon High,Neon High",
+                    "--no-auto-launch",
+                ],
+            )
+
+            r_dr_confirm = backend.run_deep_research(
+                phase="confirm",
+                conv_id="sidebar.conversation.dr-1",
+                edit_prompt_file="/tmp/edit.txt",
+                timeout_sec=600,
+                close_window=True,
+            )
+            self.assertEqual(
+                r_dr_confirm["argv"],
+                [
+                    "run-deep-research",
+                    "--phase",
+                    "confirm",
+                    "--timeout-sec",
+                    "600",
+                    "--conv-id",
+                    "sidebar.conversation.dr-1",
+                    "--edit-prompt-file",
+                    "/tmp/edit.txt",
+                    "--close-window",
+                ],
+            )
+
+            r_cv = backend.run_canvas(
+                prompt_file="/tmp/cv.txt",
+                model_candidates=["Carbon High"],
+                prefer_code=False,
+                timeout_sec=120,
+                close_window=True,
+                no_auto_launch=True,
+            )
+            self.assertEqual(
+                r_cv["argv"],
+                [
+                    "run-canvas",
+                    "--prompt-file",
+                    "/tmp/cv.txt",
+                    "--timeout-sec",
+                    "120",
+                    "--model",
+                    "Carbon High",
+                    "--no-prefer-code",
+                    "--close-window",
+                    "--no-auto-launch",
+                ],
+            )
+
+            # 跨插件共享状态协议兼容性验证：task_pool.json / slot_leases.json / safety_gate
+            mount_dir = Path(tmp) / "shared_mount"
+            mount_dir.mkdir(parents=True, exist_ok=True)
+            orch = SubagentOrchestrator(
+                settings=self._make_settings(str(state_dir)),
+                backend=MockAxBackend(),
+                sleep_fn=lambda _: None,
+            )
+            orch.register_pool_slots(str(mount_dir), ["sidebar.conversation.slot-0", "sidebar.conversation.slot-1"])
+
+            # 模拟兄弟插件（gemini-app-offload）以同构格式持有 slot-0 租约
+            leases_path = state_dir / "slot_leases.json"
+            leases_path.write_text(
+                json.dumps(
+                    {
+                        "sidebar.conversation.slot-0": {
+                            "pid": os.getpid(),
+                            "run_id": "offload-run-external",
+                            "agent_id": "offload-slot-worker",
+                            "token": "ext-tok-1",
+                            "leased_at": time.time(),
+                        }
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            acquired = orch._lease_task_slot(str(mount_dir.resolve()), "subagent-run-1", "ag-1", wait_timeout=1.0)
+            self.assertEqual(acquired, "sidebar.conversation.slot-1")
+            orch._release_task_slot(acquired, "subagent-run-1", "ag-1")
+            leases_after = json.loads(leases_path.read_text(encoding="utf-8"))
+            self.assertIn("sidebar.conversation.slot-0", leases_after)
+            self.assertNotIn("sidebar.conversation.slot-1", leases_after)
+
+            # 校验 safety_gate.audit_confirmation_card 对兄弟插件只读桥接关键字参数签名 100% 兼容
+            result_dir = state_dir / "results"
+            result_dir.mkdir(parents=True, exist_ok=True)
+            result_out = result_dir / "offload_out.md"
+            v_allow = audit_confirmation_card(
+                card_title="要运行“write_to_file”吗？",
+                card_body=f"Target: {result_out}",
+                workspace_root=str(mount_dir),
+                allowed_roots=[str(result_dir)],
+                body_truncated=False,
+                writable=False,
+                write_allowed_roots=[str(result_dir)],
+            )
+            self.assertEqual(v_allow["decision"], "allow", msg=str(v_allow))
+
+            v_deny = audit_confirmation_card(
+                card_title="要运行“write_to_file”吗？",
+                card_body=f"Target: {mount_dir / 'src.py'}",
+                workspace_root=str(mount_dir),
+                body_truncated=False,
+                writable=False,
+                write_allowed_roots=[str(result_dir)],
+            )
+            self.assertIn(v_deny["decision"], ("needs_human", "block"), msg=str(v_deny))
 
 
 if __name__ == "__main__":

@@ -42,6 +42,13 @@ jobs:
             src/ax_subagent_helper.swift \
             -o /tmp/gemini-ax-subagent-ci
           /tmp/gemini-ax-subagent-ci --version
+          /tmp/gemini-ax-subagent-ci --help | grep -q 'run-deep-research'
+          /tmp/gemini-ax-subagent-ci --help | grep -q 'run-canvas'
+          /tmp/gemini-ax-subagent-ci test-model-match --actual "Carbon 高" --target "Carbon" | grep -q '"model_matched":false'
+          /tmp/gemini-ax-subagent-ci test-model-match --actual "Carbon 高" --target "Carbon High" | grep -q '"model_matched":true'
+          /tmp/gemini-ax-subagent-ci test-model-match --actual "Carbon 高" --target "Carbon" --task-mode | grep -q '"model_matched":true'
+          /tmp/gemini-ax-subagent-ci test-model-match --actual "Neon 高" --target "Neon" | grep -q '"model_matched":false'
+          /tmp/gemini-ax-subagent-ci test-model-match --actual "Neon 高" --target "Neon High" | grep -q '"model_matched":true'
           rm -f /tmp/gemini-ax-subagent-ci
 
       - name: Run unit tests on macOS system Python 3.9+

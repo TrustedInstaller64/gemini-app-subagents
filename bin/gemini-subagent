@@ -240,6 +240,27 @@ def build_parser() -> argparse.ArgumentParser:
     sp_wc.add_argument("--run-id", required=True)
     sp_wc.add_argument("--agent-id", required=True)
 
+    sp_dr = sub.add_parser("deep-research", help="调用对话模式原生 Deep Research（支持 plan / confirm / auto）")
+    sp_dr.add_argument("--phase", default="auto", choices=["plan", "confirm", "auto"])
+    sp_dr.add_argument("--prompt", default="", help="研究课题文本")
+    sp_dr.add_argument("--prompt-file", default="", help="研究课题文件路径")
+    sp_dr.add_argument("--conv-id", default="", help="confirm 阶段定位的侧边栏会话 ID")
+    sp_dr.add_argument("--edit-prompt", default="", help="计划修订文本")
+    sp_dr.add_argument("--edit-prompt-file", default="", help="计划修订文件路径")
+    sp_dr.add_argument("--model", default="", help="逗号分隔候选模型列表")
+    sp_dr.add_argument("--timeout-sec", type=int, default=900)
+    sp_dr.add_argument("--close-window", action="store_true")
+    sp_dr.add_argument("--no-auto-launch", action="store_true")
+
+    sp_cv = sub.add_parser("canvas", help="调用对话模式右侧 Canvas 内容/源码提取")
+    sp_cv.add_argument("--prompt", default="", help="Canvas 生成指令文本")
+    sp_cv.add_argument("--prompt-file", default="", help="Canvas 生成指令文件路径")
+    sp_cv.add_argument("--model", default="", help="逗号分隔候选模型列表")
+    sp_cv.add_argument("--no-prefer-code", action="store_true", help="优先提取文档视图而非源码视图")
+    sp_cv.add_argument("--timeout-sec", type=int, default=300)
+    sp_cv.add_argument("--keep-window", action="store_true", help="完成后保留后台窗口")
+    sp_cv.add_argument("--no-auto-launch", action="store_true")
+
     sp_rt = sub.add_parser("route-preview", help="预览给定任务类型的五档模型选档结果")
     sp_rt.add_argument("--task-type", default="auto")
     sp_rt.add_argument("--prompt", default="")
@@ -368,6 +389,80 @@ def main() -> int:
 
     if args.cmd == "worktree-apply":
         return _emit(orch.apply_agent_worktree(args.run_id, args.agent_id, cleanup=not args.keep))
+
+    if args.cmd == "deep-research":
+        prompt = _read_text_arg(args.prompt, args.prompt_file)
+        edit_prompt = _read_text_arg(args.edit_prompt, args.edit_prompt_file)
+        if args.phase in ("plan", "auto") and not prompt.strip():
+            return _emit({"ok": False, "code": "INVALID_ARGUMENT", "error": f"deep-research ({args.phase}) 需要 --prompt 或 --prompt-file"})
+        if prompt.strip():
+            guard = check_recursion_guard(prompt=prompt, settings=orch.settings)
+            if not guard["ok"]:
+                return _emit(guard)
+        if edit_prompt.strip():
+            guard = check_recursion_guard(prompt=edit_prompt, settings=orch.settings)
+            if not guard["ok"]:
+                return _emit(guard)
+        models = [m.strip() for m in args.model.split(",") if m.strip()] if args.model else None
+        temp_files = []
+        try:
+            pfile = ""
+            if prompt.strip():
+                pf = orch.state_dir / "prompts" / f"dr-{uuid.uuid4().hex[:8]}.txt"
+                pf.write_text(prompt, encoding="utf-8")
+                pfile = str(pf)
+                temp_files.append(pf)
+            efile = ""
+            if edit_prompt.strip():
+                ef = orch.state_dir / "prompts" / f"dr-edit-{uuid.uuid4().hex[:8]}.txt"
+                ef.write_text(edit_prompt, encoding="utf-8")
+                efile = str(ef)
+                temp_files.append(ef)
+            return _emit(
+                orch.backend.run_deep_research(
+                    phase=args.phase,
+                    prompt_file=pfile,
+                    conv_id=args.conv_id,
+                    edit_prompt_file=efile,
+                    model_candidates=models,
+                    timeout_sec=float(args.timeout_sec),
+                    close_window=bool(args.close_window),
+                    no_auto_launch=bool(args.no_auto_launch),
+                )
+            )
+        finally:
+            for tf in temp_files:
+                try:
+                    tf.unlink()
+                except OSError:
+                    pass
+
+    if args.cmd == "canvas":
+        prompt = _read_text_arg(args.prompt, args.prompt_file)
+        if not prompt.strip():
+            return _emit({"ok": False, "code": "INVALID_ARGUMENT", "error": "canvas 需要 --prompt 或 --prompt-file"})
+        guard = check_recursion_guard(prompt=prompt, settings=orch.settings)
+        if not guard["ok"]:
+            return _emit(guard)
+        models = [m.strip() for m in args.model.split(",") if m.strip()] if args.model else None
+        pf = orch.state_dir / "prompts" / f"canvas-{uuid.uuid4().hex[:8]}.txt"
+        pf.write_text(prompt, encoding="utf-8")
+        try:
+            return _emit(
+                orch.backend.run_canvas(
+                    prompt_file=str(pf),
+                    model_candidates=models,
+                    prefer_code=not bool(args.no_prefer_code),
+                    timeout_sec=float(args.timeout_sec),
+                    close_window=not bool(args.keep_window),
+                    no_auto_launch=bool(args.no_auto_launch),
+                )
+            )
+        finally:
+            try:
+                pf.unlink()
+            except OSError:
+                pass
 
     if args.cmd == "worktree-clean":
         return _emit(orch.clean_agent_worktree(args.run_id, args.agent_id))
