@@ -761,6 +761,12 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
                 ],
             )
 
+            r_pool = backend.prepare_task_pool("/tmp/ws", count=4, model_candidates=["Carbon", "Neon"])
+            self.assertEqual(
+                r_pool["argv"],
+                ["prepare-task-pool", "--dir", "/tmp/ws", "--count", "4", "--model", "Carbon,Neon"],
+            )
+
             # 跨插件共享状态协议兼容性验证：task_pool.json / slot_leases.json / safety_gate
             mount_dir = Path(tmp) / "shared_mount"
             mount_dir.mkdir(parents=True, exist_ok=True)
@@ -819,6 +825,46 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
                 write_allowed_roots=[str(result_dir)],
             )
             self.assertIn(v_deny["decision"], ("needs_human", "block"), msg=str(v_deny))
+
+    def test_failed_turn_error_code_18_aborts_immediately_without_safety_false_positive(self) -> None:
+        class FailedTurnBackend(MockAxBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.poll_calls = 0
+
+            def dispatch_task_slot(self, conv_id: str, mount_dir: str, prompt_file: str, model_candidates: List[str]) -> Dict[str, Any]:
+                return {"ok": True, "code": 0, "model_actual": "Neon", "last_assistant_text": "上一轮旧回答"}
+
+            def poll_task_slot(self, conv_id: str, approve_verified_card: bool = False, expected_card_sha256: str = "") -> Dict[str, Any]:
+                self.poll_calls += 1
+                return {
+                    "ok": False,
+                    "code": 18,
+                    "error": "Gemini.app 服务端回合错误: 发生了错误（1076）",
+                    "conv_id": conv_id,
+                    "conv_found": True,
+                    "in_progress": False,
+                    "needs_attention": False,
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mount_root = Path(tmp) / "workspace"
+            mount_root.mkdir()
+            backend = FailedTurnBackend()
+            orch = SubagentOrchestrator(
+                settings=self._make_settings(tmp),
+                backend=backend,
+                sleep_fn=lambda _: None,
+            )
+            orch.register_pool_slots(str(mount_root), ["sidebar.conversation.slot-0"])
+            res = orch.spawn_subagent(prompt="检查仓库状态", mode="task", dir_path=str(mount_root), writable=False, wait_seconds=10)
+            self.assertFalse(res["ok"], msg=str(res))
+            ag = res["agents"][0]
+            self.assertEqual(ag["status"], "failed")
+            self.assertEqual(ag.get("code"), 18)
+            self.assertIn("1076", ag.get("error", ""))
+            self.assertNotIn("safety_block", ag)
+            self.assertEqual(backend.poll_calls, 1)
 
 
 if __name__ == "__main__":

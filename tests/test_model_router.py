@@ -123,10 +123,22 @@ class TestModelRouter(unittest.TestCase):
             )
             self.assertEqual(cp_build.returncode, 0, msg=cp_build.stderr)
 
+            cp_ver = subprocess.run([str(bin_path), "--version"], text=True, capture_output=True, check=True)
+            ver_data = json.loads(cp_ver.stdout)
+            self.assertTrue(ver_data["ok"])
+            self.assertEqual(ver_data["version"], "1.1.0")
+
             cp_help = subprocess.run([str(bin_path), "--help"], text=True, capture_output=True, check=True)
             help_data = json.loads(cp_help.stdout)
             self.assertTrue(help_data["ok"])
-            for subcmd in ("run-deep-research", "run-canvas", "test-model-match"):
+            for subcmd in (
+                "run-temp-chat",
+                "run-deep-research",
+                "run-canvas",
+                "dispatch-task-slot",
+                "poll-task-slot",
+                "test-model-match",
+            ):
                 self.assertIn(subcmd, help_data["message"])
 
             cases = [

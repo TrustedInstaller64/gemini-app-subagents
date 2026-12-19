@@ -6,7 +6,7 @@ import Foundation
 
 // MARK: - Constants & JSON Output
 
-let kHelperVersion = "1.0.0"
+let kHelperVersion = "1.1.0"
 let kGeminiBundleID = "com.google.GeminiMacOS"
 
 struct HelperOutput: Codable {
@@ -216,19 +216,26 @@ func ensureGeminiRunning(autoLaunch: Bool, timeoutSec: Double = 12.0) -> (app: N
 
 func getStandardWindows(_ axApp: AXUIElement) -> [AXUIElement] {
     guard let wins = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
-    let standard = wins.filter { w in
+    // 严格仅返回标准应用窗口 AXStandardWindow，彻底排除 Mini Chat (AXDialog)
+    return wins.filter { w in
         let role = axString(w, kAXRoleAttribute)
         let sub = axString(w, kAXSubroleAttribute)
-        return role == "AXWindow" && (sub == "AXStandardWindow" || sub.isEmpty)
+        return role == "AXWindow" && sub == "AXStandardWindow"
     }
-    return standard.isEmpty ? wins : standard
 }
 
 func getMainWindow(_ axApp: AXUIElement) -> AXUIElement? {
-    if let mw = asAXUIElement(axAttr(axApp, kAXMainWindowAttribute)) {
+    if let mw = asAXUIElement(axAttr(axApp, kAXMainWindowAttribute)),
+       axString(mw, kAXSubroleAttribute) == "AXStandardWindow" {
         return mw
     }
     return getStandardWindows(axApp).first
+}
+
+/// 静默将目标后台标准窗口设为 Gemini.app 内部 MainWindow（绝不激活应用到屏幕前台），确保菜单栏动作精准指向目标窗。
+func setAppMainWindowQuietly(_ win: AXUIElement) {
+    _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+    usleep(100_000)
 }
 
 func findMenuItem(_ axApp: AXUIElement, titles: [String]) -> AXUIElement? {
@@ -241,8 +248,17 @@ func findMenuItem(_ axApp: AXUIElement, titles: [String]) -> AXUIElement? {
 }
 
 /// 保护父窗口：若存在多个窗口，优先返回非主窗口作为后台 Worker；
-/// 若当前仅有 1 个主窗口（用户或父会话所在），则尝试通过菜单栏后台创建独立 Worker 窗口，绝不抢焦点。
+/// 若当前仅有 1 个主窗口（用户或父会话所在），则尝试通过菜单栏后台创建独立 Worker 窗口，并在建窗后归还前台焦点。
 func ensureDedicatedWorkerWindow(_ axApp: AXUIElement, forceNewWindow: Bool = false) -> (window: AXUIElement?, created: Bool, error: String?) {
+    let prevFrontApp = NSWorkspace.shared.frontmostApplication
+    func restoreFrontmostIfStolen() {
+        if let prev = prevFrontApp,
+           prev.bundleIdentifier != kGeminiBundleID,
+           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == kGeminiBundleID {
+            _ = prev.activate(options: [])
+        }
+    }
+
     let beforeWins = getStandardWindows(axApp)
     let mainWin = getMainWindow(axApp)
 
@@ -257,10 +273,11 @@ func ensureDedicatedWorkerWindow(_ axApp: AXUIElement, forceNewWindow: Bool = fa
     if let newWinItem = findMenuItem(axApp, titles: ["新窗口", "新建窗口", "New Window"]) {
         let beforeCount = beforeWins.count
         if axPress(newWinItem) == .success {
-            let appeared = waitUntil(timeoutSec: 4.0, intervalMs: 100) {
+            let appeared = waitUntil(timeoutSec: 4.5, intervalMs: 100) {
                 getStandardWindows(axApp).count > beforeCount
             }
             if appeared {
+                restoreFrontmostIfStolen()
                 let afterWins = getStandardWindows(axApp)
                 // 通过 CFEqual 差集精准锁定本次新建窗口，彻底避免并发错选其他 Worker 窗口
                 if let exactNew = afterWins.first(where: { cand in
@@ -279,9 +296,10 @@ func ensureDedicatedWorkerWindow(_ axApp: AXUIElement, forceNewWindow: Bool = fa
 
     if beforeWins.isEmpty, let openItem = findMenuItem(axApp, titles: ["打开应用", "Open App", "Open Gemini"]) {
         _ = axPress(openItem)
-        let appeared = waitUntil(timeoutSec: 4.0, intervalMs: 100) {
+        let appeared = waitUntil(timeoutSec: 4.5, intervalMs: 100) {
             !getStandardWindows(axApp).isEmpty
         }
+        restoreFrontmostIfStolen()
         if appeared {
             return (getStandardWindows(axApp).last, true, nil)
         }
@@ -290,15 +308,114 @@ func ensureDedicatedWorkerWindow(_ axApp: AXUIElement, forceNewWindow: Bool = fa
     if let fallback = beforeWins.last {
         return (fallback, false, nil)
     }
-    return (nil, false, "未能定位或创建 Gemini.app 后台 Worker 窗口")
+    return (nil, false, "未能定位或创建 Gemini.app 后台标准 Worker 窗口（AXStandardWindow）")
+}
+
+func hasSidebarCapability(_ win: AXUIElement) -> Bool {
+    if findSidebarContainer(win) != nil { return true }
+    return axFind(win, maxDepth: 10, pred: { axString($0, "AXIdentifier") == "sidebar_toggle" }) != nil
+}
+
+func ensureSidebarWindow(_ axApp: AXUIElement) -> (window: AXUIElement?, error: String?) {
+    let prevFrontApp = NSWorkspace.shared.frontmostApplication
+    func restoreFrontmostIfStolen() {
+        if let prev = prevFrontApp,
+           prev.bundleIdentifier != kGeminiBundleID,
+           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == kGeminiBundleID {
+            _ = prev.activate(options: [])
+        }
+    }
+
+    let wins = getStandardWindows(axApp)
+    let mainWin = getMainWindow(axApp)
+    let sidebarWins = wins.filter { hasSidebarCapability($0) }
+    if !sidebarWins.isEmpty {
+        // 若存在多个完整侧边栏窗口，优先非前台主窗；仅有一个完整侧边栏窗口时直接后台复用
+        if let nonMain = sidebarWins.reversed().first(where: { mw in
+            guard let curMain = mainWin else { return true }
+            return !CFEqual(mw, curMain)
+        }) {
+            return (nonMain, nil)
+        }
+        return (sidebarWins.first, nil)
+    }
+
+    if let openItem = findMenuItem(axApp, titles: ["打开应用", "Open App", "Open Gemini"]) {
+        _ = axPress(openItem)
+        _ = waitUntil(timeoutSec: 4.5, intervalMs: 100) {
+            getStandardWindows(axApp).contains(where: { hasSidebarCapability($0) })
+        }
+        restoreFrontmostIfStolen()
+        if let found = getStandardWindows(axApp).first(where: { hasSidebarCapability($0) }) {
+            return (found, nil)
+        }
+    }
+
+    let fallback = ensureDedicatedWorkerWindow(axApp, forceNewWindow: false)
+    return (fallback.window, fallback.error)
 }
 
 func closeWorkerWindowSafely(_ axApp: AXUIElement, _ window: AXUIElement) {
     let wins = getStandardWindows(axApp)
-    guard wins.count > 1 else { return }
+    // 保留用户主窗口与至少 1 个常驻后台 Worker 标准窗口，避免反复开关窗口造成焦点闪烁
+    guard wins.count > 2 else { return }
     if let closeBtn = asAXUIElement(axAttr(window, kAXCloseButtonAttribute)) {
         _ = axPress(closeBtn)
     }
+}
+
+func pressWindowNewChatButton(_ axApp: AXUIElement, _ win: AXUIElement) {
+    if let btn = axFind(win, maxDepth: 12, pred: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        let d = axString(el, kAXDescriptionAttribute)
+        let t = axString(el, kAXTitleAttribute)
+        return d == "发起新对话" || d.lowercased() == "new chat" || t == "发起新对话" || t.lowercased() == "new chat"
+    }) {
+        _ = axPress(btn)
+        usleep(350_000)
+        return
+    }
+    setAppMainWindowQuietly(win)
+    if let newChat = findMenuItem(axApp, titles: ["发起新对话", "New Chat", "New chat"]) {
+        _ = axPress(newChat)
+        usleep(450_000)
+    }
+}
+
+/// 在目标后台窗口中精准开启全新空白临时对话（优先直点窗口内 tempChat_button，杜绝菜单错打主窗口）。
+@discardableResult
+func activateFreshTemporaryChat(_ axApp: AXUIElement, _ win: AXUIElement) -> Bool {
+    func isTempComposer(_ w: AXUIElement) -> Bool {
+        if let ta = findComposerTextArea(w) {
+            let d = axString(ta, kAXDescriptionAttribute).lowercased()
+            if d.contains("临时对话") || d.contains("temporary") {
+                return true
+            }
+        }
+        return false
+    }
+
+    // 若已在非空临时对话中，先点新对话清空再切回全新空白临时对话
+    if isTempComposer(win) && countCopyButtons(win) > 0 {
+        pressWindowNewChatButton(axApp, win)
+    }
+
+    if !isTempComposer(win) {
+        if let tempBtn = axFind(win, maxDepth: 14, pred: { axString($0, "AXIdentifier") == "tempChat_button" }) {
+            _ = axPress(tempBtn)
+            if waitUntil(timeoutSec: 2.5, intervalMs: 80, cond: { isTempComposer(win) }) {
+                return true
+            }
+        }
+        setAppMainWindowQuietly(win)
+        if let tempItem = findMenuItem(axApp, titles: ["发起新的临时对话", "New Temporary Chat"]) {
+            _ = axPress(tempItem)
+            if waitUntil(timeoutSec: 2.5, intervalMs: 80, cond: { isTempComposer(win) }) {
+                return true
+            }
+        }
+    }
+    return isTempComposer(win)
 }
 
 // MARK: - Composer, Sidebar, Mode & Model Selectors
@@ -461,6 +578,7 @@ func selectModelFromCandidates(
     guard let nextItem = findMenuItem(axApp, titles: ["下一个模型", "Next Model"]) else {
         return (false, startModel, false, startModel, startModel.isEmpty ? [] : [startModel])
     }
+    setAppMainWindowQuietly(win)
 
     var seen: [String] = startModel.isEmpty ? [] : [startModel]
     var cur = startModel
@@ -508,6 +626,7 @@ func restoreModelIfChanged(_ axApp: AXUIElement, _ win: AXUIElement, originalMod
     let cur = readModelName(win)
     if cur == originalModel { return }
     guard let nextItem = findMenuItem(axApp, titles: ["下一个模型", "Next Model"]) else { return }
+    setAppMainWindowQuietly(win)
     var now = cur
     for _ in 0..<16 {
         _ = axPress(nextItem)
@@ -543,12 +662,63 @@ func findContentContainer(_ win: AXUIElement) -> AXUIElement {
     return panes.first ?? win
 }
 
-func collectContentTexts(_ el: AXUIElement, maxDepth: Int = 22, depth: Int = 0, skipEl: AXUIElement? = nil, out: inout [String]) {
+func isUiChromeNoise(_ raw: String, winTitle: String = "") -> Bool {
+    let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if t.isEmpty { return true }
+    let low = t.lowercased()
+    let fixedNoise: Set<String> = [
+        "发起新对话",
+        "new chat",
+        "临时对话",
+        "temporary chat",
+        "有可用更新",
+        "update available",
+        "gemini 是一款 ai 工具，其回答未必正确无误。",
+        "gemini is an ai tool and its responses may not always be accurate.",
+        "gemini may display inaccurate info",
+    ]
+    if fixedNoise.contains(low) { return true }
+    if t.contains("临时对话不会显示在") || low.contains("temporary chats won't appear") ||
+        t.contains("回答未必正确无误") || low.contains("responses may not always be accurate") {
+        return true
+    }
+    let wt = winTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !wt.isEmpty {
+        if t == wt { return true }
+        let prefixes = ["Gemini - ", "Gemini — ", "Gemini – "]
+        for p in prefixes where wt.hasPrefix(p) {
+            let bare = String(wt.dropFirst(p.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !bare.isEmpty && t == bare { return true }
+        }
+    }
+    return false
+}
+
+func countCopyButtons(_ win: AXUIElement) -> Int {
+    var btns: [AXUIElement] = []
+    axFindAll(findContentContainer(win), maxDepth: 22, pred: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        let id = axString(el, "AXIdentifier")
+        return id == "copy-button" || id == "thumb-up-unselected" || id == "thumb-up-selected"
+    }, out: &btns)
+    // 每个已完成的回答同时渲染 copy-button 与 thumb-up；以 copy-button 为主、无 copy-button 时退回 thumb-up 计数
+    let copyCount = btns.filter { axString($0, "AXIdentifier") == "copy-button" }.count
+    return copyCount > 0 ? copyCount : btns.count
+}
+
+func collectContentTexts(
+    _ el: AXUIElement,
+    maxDepth: Int = 22,
+    depth: Int = 0,
+    skipEl: AXUIElement? = nil,
+    includeHeadings: Bool = false,
+    out: inout [String]
+) {
     if depth > maxDepth { return }
     if let skip = skipEl, CFEqual(el, skip) { return }
     let role = axString(el, kAXRoleAttribute)
     if role == "AXOutline" || role == "AXTextArea" { return }
-    if role == "AXStaticText" || role == "AXHeading" {
+    if role == "AXStaticText" || (includeHeadings && role == "AXHeading") {
         let v = axString(el, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
         let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
         let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -556,8 +726,50 @@ func collectContentTexts(_ el: AXUIElement, maxDepth: Int = 22, depth: Int = 0, 
         if !picked.isEmpty { out.append(picked) }
     }
     for c in axChildren(el) {
-        collectContentTexts(c, maxDepth: maxDepth, depth: depth + 1, skipEl: skipEl, out: &out)
+        collectContentTexts(c, maxDepth: maxDepth, depth: depth + 1, skipEl: skipEl, includeHeadings: includeHeadings, out: &out)
     }
+}
+
+/// 按文档树顺序提取右侧内容区最后一轮用户提问 (AXHeading) 之后的全部完整助手段落文本，并标注是否检测到提问头。
+func extractLatestAssistantTurn(_ win: AXUIElement) -> (text: String?, sawHeading: Bool) {
+    let root = findContentContainer(win)
+    let winTitle = axString(win, kAXTitleAttribute)
+    var currentTurn: [String] = []
+    var sawHeading = false
+
+    func walk(_ el: AXUIElement, _ depth: Int) {
+        if depth > 24 { return }
+        let role = axString(el, kAXRoleAttribute)
+        if role == "AXOutline" || role == "AXTextArea" { return }
+        if role == "AXHeading" {
+            let v = axString(el, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            let headingTxt = !v.isEmpty ? v : d
+            if !headingTxt.isEmpty && !isUiChromeNoise(headingTxt, winTitle: winTitle) {
+                sawHeading = true
+                currentTurn.removeAll()
+            }
+        } else if role == "AXStaticText" {
+            let v = axString(el, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            let picked = !v.isEmpty ? v : (!d.isEmpty ? d : t)
+            if !picked.isEmpty && !isUiChromeNoise(picked, winTitle: winTitle) {
+                currentTurn.append(picked)
+            }
+        }
+        for c in axChildren(el) {
+            walk(c, depth + 1)
+        }
+    }
+    walk(root, 0)
+    guard sawHeading || !currentTurn.isEmpty else { return (nil, false) }
+    let joined = currentTurn.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    return (joined.isEmpty ? nil : joined, sawHeading)
+}
+
+func extractLatestAssistantTurnText(_ win: AXUIElement) -> String? {
+    return extractLatestAssistantTurn(win).text
 }
 
 func detectRateLimitOrQuota(_ text: String) -> (rateLimited: Bool, quotaExhausted: Bool) {
@@ -580,6 +792,56 @@ func detectRateLimitOrQuotaFromNodes(_ nodes: [String]) -> (rateLimited: Bool, q
         if f.quotaExhausted { qe = true }
     }
     return (rl, qe)
+}
+
+/// 检测 Gemini.app 内容区是否弹出服务端回合错误卡片 (id="chat.failedTurnErrorView")，并可按需点击“返回”清理死锁卡片。
+func inspectFailedTurnError(_ win: AXUIElement, dismissIfPresent: Bool = false) -> (present: Bool, message: String?, dismissed: Bool) {
+    let root = findContentContainer(win)
+    var errNodes: [AXUIElement] = []
+    axFindAll(root, maxDepth: 20, pred: { axString($0, "AXIdentifier") == "chat.failedTurnErrorView" }, out: &errNodes)
+    guard !errNodes.isEmpty else {
+        return (false, nil, false)
+    }
+
+    var rawTexts: [String] = []
+    var backBtn: AXUIElement? = nil
+    for node in errNodes {
+        let role = axString(node, kAXRoleAttribute)
+        if role == "AXStaticText" {
+            let v = axString(node, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            let d = axString(node, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            let t = axString(node, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            let picked = !v.isEmpty ? v : (!d.isEmpty ? d : t)
+            if !picked.isEmpty && picked.lowercased() != "warning" && !rawTexts.contains(picked) {
+                rawTexts.append(picked)
+            }
+        } else if role == "AXButton" && backBtn == nil {
+            let d = axString(node, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            let t = axString(node, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            let dl = d.lowercased()
+            let tl = t.lowercased()
+            if d == "返回" || t == "返回" || dl == "back" || tl == "back" || dl == "dismiss" || tl == "dismiss" {
+                backBtn = node
+            }
+        }
+    }
+
+    // 去除被其他更长复合提示包含的短重复片段，保留最完整错误原文
+    let cleanedTexts = rawTexts.filter { cand in
+        !rawTexts.contains(where: { other in other.count > cand.count && other.contains(cand) })
+    }
+    let errMsg = (cleanedTexts.isEmpty ? rawTexts : cleanedTexts).joined(separator: " / ")
+
+    var dismissed = false
+    if dismissIfPresent, let btn = backBtn {
+        _ = axPress(btn)
+        dismissed = waitUntil(timeoutSec: 2.0, intervalMs: 80) {
+            var left: [AXUIElement] = []
+            axFindAll(findContentContainer(win), maxDepth: 20, pred: { axString($0, "AXIdentifier") == "chat.failedTurnErrorView" }, out: &left)
+            return left.isEmpty
+        }
+    }
+    return (true, errMsg.isEmpty ? nil : errMsg, dismissed)
 }
 
 func dismissBackupCardIfPresent(_ win: AXUIElement) -> Bool {
@@ -1145,16 +1407,11 @@ if cmd == "run-temp-chat" {
         emitAndExit(out)
     }
 
-    if let tempItem = findMenuItem(axApp, titles: ["发起新的临时对话", "New Temporary Chat"]) {
-        _ = axPress(tempItem)
-        usleep(450_000)
-    } else if let chatItem = findMenuItem(axApp, titles: ["切换到对话", "Switch to Chat"]) {
-        _ = axPress(chatItem)
-        usleep(350_000)
-    }
+    _ = activateFreshTemporaryChat(axApp, win)
 
     let modelSel = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: false)
     startModelToRestore = modelSel.startModel
+    let beforeCopyCount = countCopyButtons(win)
     let beforeTexts: [String] = {
         var t: [String] = []
         collectContentTexts(findContentContainer(win), out: &t)
@@ -1177,29 +1434,26 @@ if cmd == "run-temp-chat" {
     }
 
     let promptTrimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-    let promptLineSet = Set(
-        prompt.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-    )
     let beforeSet = Set(beforeTexts)
     func filterAssistantDelta(_ texts: [String]) -> [String] {
+        let curWinTitle = axString(win, kAXTitleAttribute)
         return texts.filter { raw in
             let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if t.isEmpty || beforeSet.contains(raw) || beforeSet.contains(t) { return false }
-            if t == promptTrimmed || promptLineSet.contains(t) { return false }
-            if t.count >= 24 && promptTrimmed.contains(t) { return false }
+            if isUiChromeNoise(t, winTitle: curWinTitle) { return false }
+            if t == promptTrimmed { return false }
             return true
         }
     }
 
     var sawRunning = waitUntil(timeoutSec: 10.0, intervalMs: 120) {
-        findStopButton(win) != nil
+        findStopButton(win) != nil || countCopyButtons(win) > beforeCopyCount
     }
 
     let deadline = CFAbsoluteTimeGetCurrent() + timeoutSec
     var lastAnswerJoined = ""
     var stableTicks = 0
+    var fallbackStableTicks = 0
     var finished = false
 
     while CFAbsoluteTimeGetCurrent() < deadline {
@@ -1220,12 +1474,24 @@ if cmd == "run-temp-chat" {
                 quota_exhausted: flags.quotaExhausted
             ))
         }
+        if !isRunning {
+            let failedTurn = inspectFailedTurnError(win, dismissIfPresent: false)
+            if failedTurn.present {
+                cleanupAndEmit(HelperOutput(
+                    ok: false,
+                    code: 18,
+                    error: "Gemini.app 服务端回合错误: \(failedTurn.message ?? "未知错误")",
+                    model_actual: modelSel.actual.isEmpty ? nil : modelSel.actual
+                ))
+            }
+        }
 
+        let hasCompletedAnchor = countCopyButtons(win) > beforeCopyCount
         let answerJoined = answerDelta.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !isRunning && !answerJoined.isEmpty && (sawRunning || !answerDelta.isEmpty) {
+        if !isRunning && !answerJoined.isEmpty && hasCompletedAnchor {
             if answerJoined == lastAnswerJoined {
                 stableTicks += 1
-                if stableTicks >= 3 {
+                if stableTicks >= 2 {
                     finished = true
                     break
                 }
@@ -1233,6 +1499,21 @@ if cmd == "run-temp-chat" {
                 lastAnswerJoined = answerJoined
                 stableTicks = 0
             }
+        } else if !isRunning && !answerJoined.isEmpty && sawRunning {
+            // 无 copy-button 的特殊系统卡片回退稳态（必须先见过运行态且连续稳定 3.2s）
+            if answerJoined == lastAnswerJoined {
+                fallbackStableTicks += 1
+                if fallbackStableTicks >= 8 {
+                    finished = true
+                    break
+                }
+            } else {
+                lastAnswerJoined = answerJoined
+                fallbackStableTicks = 0
+            }
+        } else {
+            stableTicks = 0
+            fallbackStableTicks = 0
         }
         usleep(400_000)
     }
@@ -1318,16 +1599,16 @@ if cmd == "run-deep-research" {
         _ = ensureSidebarOpen(win)
         let beforeIds = Set(listSidebarConvIds(win))
 
-        if let newChat = findMenuItem(axApp, titles: ["发起新对话", "New Chat", "New chat"]) {
-            _ = axPress(newChat)
-            usleep(450_000)
-        }
+        pressWindowNewChatButton(axApp, win)
         if let askBtn = axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-ask" }) {
             _ = axPress(askBtn)
             usleep(250_000)
-        } else if let swChat = findMenuItem(axApp, titles: ["切换到对话", "Switch to Chat"]) {
-            _ = axPress(swChat)
-            usleep(250_000)
+        } else {
+            setAppMainWindowQuietly(win)
+            if let swChat = findMenuItem(axApp, titles: ["切换到对话", "Switch to Chat"]) {
+                _ = axPress(swChat)
+                usleep(250_000)
+            }
         }
 
         let modelSel = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: false)
@@ -1687,13 +1968,11 @@ if cmd == "run-canvas" {
         emitAndExit(out)
     }
 
-    if let newChat = findMenuItem(axApp, titles: ["发起新对话", "New Chat", "New chat"]) {
-        _ = axPress(newChat)
-        usleep(450_000)
-    }
+    pressWindowNewChatButton(axApp, win)
     let modelSel = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: false)
     startModelToRestore = modelSel.startModel
 
+    let beforeCopyCount = countCopyButtons(win)
     var beforeTexts: [String] = []
     collectContentTexts(findContentContainer(win), out: &beforeTexts)
     let beforeSet = Set(beforeTexts)
@@ -1715,22 +1994,20 @@ if cmd == "run-canvas" {
     }
 
     let promptTrimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-    let promptLineSet = Set(
-        prompt.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-    )
     func filterCanvasAssistantDelta(_ texts: [String]) -> [String] {
+        let curWinTitle = axString(win, kAXTitleAttribute)
         return texts.filter { raw in
             let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if t.isEmpty || beforeSet.contains(raw) || beforeSet.contains(t) { return false }
-            if t == promptTrimmed || promptLineSet.contains(t) { return false }
-            if t.count >= 24 && promptTrimmed.contains(t) { return false }
+            if isUiChromeNoise(t, winTitle: curWinTitle) { return false }
+            if t == promptTrimmed { return false }
             return true
         }
     }
 
-    var sawRunning = waitUntil(timeoutSec: 10.0, intervalMs: 120) { findStopButton(win) != nil }
+    var sawRunning = waitUntil(timeoutSec: 10.0, intervalMs: 120) {
+        findStopButton(win) != nil || countCopyButtons(win) > beforeCopyCount
+    }
     let deadline = CFAbsoluteTimeGetCurrent() + timeoutSec
     var stableTicks = 0
     var lastStateKey = ""
@@ -1754,17 +2031,42 @@ if cmd == "run-canvas" {
                 quota_exhausted: flags.quotaExhausted
             ))
         }
+        if !isRunning {
+            let failedTurn = inspectFailedTurnError(win, dismissIfPresent: false)
+            if failedTurn.present {
+                finishCanvas(HelperOutput(
+                    ok: false,
+                    code: 18,
+                    error: "Gemini.app 服务端回合错误: \(failedTurn.message ?? "未知错误")",
+                    app_auto_launched: runRes.launched,
+                    model_actual: modelSel.actual.isEmpty ? nil : modelSel.actual
+                ))
+            }
+        }
 
         let hasCanvasChip = axFind(win, maxDepth: 18, pred: { el in
             let id = axString(el, "AXIdentifier")
             return id == "canvas-entry-chip" || id == "canvas-open-button" || id == "canvas-panel-title"
         }) != nil
+        let hasCompletedAnchor = countCopyButtons(win) > beforeCopyCount
         let answerJoined = answerDelta.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !isRunning && (hasCanvasChip || !answerJoined.isEmpty) && (sawRunning || hasCanvasChip || !answerDelta.isEmpty) {
+        if !isRunning && (hasCanvasChip || (hasCompletedAnchor && !answerJoined.isEmpty)) {
             let stateKey = "\(hasCanvasChip ? "1" : "0")|\(answerJoined)"
             if stateKey == lastStateKey {
                 stableTicks += 1
-                if stableTicks >= 3 {
+                if stableTicks >= 2 {
+                    finished = true
+                    break
+                }
+            } else {
+                lastStateKey = stateKey
+                stableTicks = 0
+            }
+        } else if !isRunning && !answerJoined.isEmpty && sawRunning {
+            let stateKey = "fallback|\(answerJoined)"
+            if stateKey == lastStateKey {
+                stableTicks += 1
+                if stableTicks >= 8 {
                     finished = true
                     break
                 }
@@ -1800,7 +2102,7 @@ if cmd == "run-canvas" {
 
     finishCanvas(HelperOutput(
         ok: !finalOut.isEmpty,
-        code: finalOut.isEmpty ? 17 : 0,
+        code: finalOut.isEmpty ? 124 : 0,
         message: canvasRes.content != nil ? "已提取 Canvas 源码/内容" : "未检测到独立 Canvas，已回退提取聊天区内容",
         app_auto_launched: runRes.launched,
         model_actual: modelSel.actual.isEmpty ? nil : modelSel.actual,
@@ -1830,29 +2132,67 @@ if cmd == "dispatch-task-slot" {
         emitAndExit(out)
     }
 
-    let winRes = ensureDedicatedWorkerWindow(axApp, forceNewWindow: false)
+    let winRes = ensureSidebarWindow(axApp)
     guard let win = winRes.window else {
-        unlockAndEmit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位后台任务工作窗口"))
+        unlockAndEmit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位带侧边栏的任务工作窗口"))
     }
     guard ensureSidebarOpen(win), let slot = findSidebarConv(win, convId: convId) else {
         unlockAndEmit(HelperOutput(ok: false, code: 13, error: "侧边栏未找到预建任务槽位: \(convId)", conv_id: convId, conv_found: false))
     }
     let st = sidebarFlags(slot.desc)
-    if st.inProgress || st.needsAttention {
-        unlockAndEmit(HelperOutput(ok: false, code: 13, error: "任务槽位 \(convId) 正处于忙碌或待确认态", conv_id: convId, in_progress: st.inProgress, needs_attention: st.needsAttention))
+    if st.inProgress {
+        unlockAndEmit(HelperOutput(ok: false, code: 13, error: "任务槽位 \(convId) 正处于运行中", conv_id: convId, in_progress: true, needs_attention: st.needsAttention))
     }
 
     _ = axPress(slot.el)
-    _ = waitUntil(timeoutSec: 3.0, intervalMs: 80) { findComposerTextArea(win) != nil }
-    usleep(150_000)
+    _ = waitUntil(timeoutSec: 3.0, intervalMs: 80) {
+        findComposerTextArea(win) != nil || inspectFailedTurnError(win, dismissIfPresent: false).present
+    }
+    usleep(200_000)
+
+    if st.needsAttention || inspectFailedTurnError(win, dismissIfPresent: false).present {
+        // 强制先检查是否存在真实工具/高危安全确认卡，绝不误清待人工确认的安全卡片
+        let card = inspectConfirmationCard(
+            win,
+            approveIfVerified: false,
+            expectedCardSha256: nil,
+            sidebarNeedsAttention: st.needsAttention
+        )
+        if let cardTitle = card.title {
+            unlockAndEmit(HelperOutput(
+                ok: false,
+                code: 13,
+                error: "任务槽位 \(convId) 存在待确认安全卡片: \(cardTitle)",
+                conv_id: convId,
+                in_progress: false,
+                needs_attention: true,
+                confirmation_title: cardTitle
+            ))
+        }
+        let failedTurn = inspectFailedTurnError(win, dismissIfPresent: true)
+        if failedTurn.present {
+            if !failedTurn.dismissed {
+                unlockAndEmit(HelperOutput(
+                    ok: false,
+                    code: 13,
+                    error: "任务槽位 \(convId) 遗留服务端错误卡片且未能自动返回清除: \(failedTurn.message ?? "未知错误")",
+                    conv_id: convId,
+                    in_progress: false,
+                    needs_attention: true
+                ))
+            }
+            _ = waitUntil(timeoutSec: 2.5, intervalMs: 80) { findComposerTextArea(win) != nil }
+            usleep(150_000)
+        } else if st.needsAttention && findComposerTextArea(win) == nil {
+            unlockAndEmit(HelperOutput(ok: false, code: 13, error: "任务槽位 \(convId) 正处于待确认态且输入框不可用", conv_id: convId, in_progress: false, needs_attention: true))
+        }
+    }
 
     if findStopButton(win) != nil {
         unlockAndEmit(HelperOutput(ok: false, code: 13, error: "任务槽位正文仍有运行中 stop_button", conv_id: convId, in_progress: true))
     }
 
-    var preTexts: [String] = []
-    collectContentTexts(findContentContainer(win), out: &preTexts)
-    let baselineLastText = preTexts.last
+    let baselineLastText = extractLatestAssistantTurnText(win)
 
     let modelSel = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: true)
     let sendRes = writeAndSendPrompt(win, prompt: prompt)
@@ -1894,9 +2234,9 @@ if cmd == "poll-task-slot" {
         emitAndExit(out)
     }
 
-    let winRes = ensureDedicatedWorkerWindow(axApp, forceNewWindow: false)
+    let winRes = ensureSidebarWindow(axApp)
     guard let win = winRes.window else {
-        unlockAndEmit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位后台工作窗口"))
+        unlockAndEmit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位带侧边栏的任务工作窗口"))
     }
     guard ensureSidebarOpen(win), let slot = findSidebarConv(win, convId: convId) else {
         unlockAndEmit(HelperOutput(ok: true, code: 0, conv_id: convId, conv_found: false, in_progress: false, needs_attention: false))
@@ -1910,11 +2250,12 @@ if cmd == "poll-task-slot" {
     var approvedTool: String? = nil
     var lastText: String? = nil
     var bodyJoined = ""
-
     var tailBannerNodes: [String] = []
+    var failedTurnErr: String? = nil
+
     if flags.needsAttention || approveVerified || !flags.inProgress {
         _ = axPress(slot.el)
-        usleep(200_000)
+        usleep(350_000)
         let card = inspectConfirmationCard(
             win,
             approveIfVerified: approveVerified,
@@ -1927,15 +2268,38 @@ if cmd == "poll-task-slot" {
         cardTruncated = card.truncated ? true : nil
         approvedTool = card.approvedTool
 
+        if cardTitle == nil {
+            let ft = inspectFailedTurnError(win, dismissIfPresent: false)
+            if ft.present {
+                failedTurnErr = ft.message ?? "未知服务端回合错误"
+            }
+        }
+
         var texts: [String] = []
         collectContentTexts(findContentContainer(win), out: &texts)
-        bodyJoined = String(texts.joined(separator: "\n").suffix(4000))
-        lastText = texts.last
-        tailBannerNodes = Array(texts.suffix(2))
+        let curWinTitle = axString(win, kAXTitleAttribute)
+        let cleanTexts = texts.filter { !isUiChromeNoise($0, winTitle: curWinTitle) }
+        bodyJoined = String(cleanTexts.joined(separator: "\n").suffix(4000))
+        let latestTurn = extractLatestAssistantTurn(win)
+        // 已检测到提问头时严格只取最新轮次助手回复，绝不回退抓取上一轮历史片段
+        lastText = latestTurn.sawHeading ? latestTurn.text : (latestTurn.text ?? cleanTexts.last)
+        tailBannerNodes = Array(cleanTexts.suffix(2))
     }
 
     let limitFlags = detectRateLimitOrQuotaFromNodes(tailBannerNodes)
     let hasStop = findStopButton(win) != nil
+    if let ftErr = failedTurnErr, !flags.inProgress && !hasStop && cardTitle == nil {
+        unlockAndEmit(HelperOutput(
+            ok: false,
+            code: 18,
+            error: "Gemini.app 服务端回合错误: \(ftErr)",
+            conv_id: convId,
+            conv_found: true,
+            in_progress: false,
+            needs_attention: false,
+            body_text: bodyJoined
+        ))
+    }
     unlockAndEmit(HelperOutput(
         ok: true,
         code: 0,
@@ -1960,31 +2324,43 @@ if cmd == "prepare-task-pool" {
         emitAndExit(HelperOutput(ok: false, code: 2, error: "prepare-task-pool 需要 --dir"))
     }
     let count = max(1, min(6, Int(argValue("--count") ?? "6") ?? 6))
+    let modelCandidates = (argValue("--model") ?? "")
+        .split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
     let uiLockFd = acquireUiDispatchLock()
     func unlockAndEmit(_ out: HelperOutput) -> Never {
         releaseUiDispatchLock(uiLockFd)
         emitAndExit(out)
     }
 
-    let winRes = ensureDedicatedWorkerWindow(axApp, forceNewWindow: false)
+    let winRes = ensureSidebarWindow(axApp)
     guard let win = winRes.window else {
-        unlockAndEmit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位后台工作窗口"))
+        unlockAndEmit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位带侧边栏的任务工作窗口"))
     }
     _ = ensureSidebarOpen(win)
     var createdIds: [String] = []
+    var lastServerErr: String? = nil
 
     for idx in 1...count {
         let beforeIds = Set(listSidebarConvIds(win))
-        if let newChat = findMenuItem(axApp, titles: ["发起新对话", "New Chat", "New chat"]) {
-            _ = axPress(newChat)
-            usleep(450_000)
+        pressWindowNewChatButton(axApp, win)
+        _ = waitUntil(timeoutSec: 2.5, intervalMs: 100) {
+            axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) != nil
         }
         if let taskBtn = axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
             _ = axPress(taskBtn)
-            usleep(300_000)
-        } else if let swTask = findMenuItem(axApp, titles: ["切换到任务", "Switch to Task"]) {
-            _ = axPress(swTask)
-            usleep(300_000)
+            usleep(350_000)
+        } else {
+            setAppMainWindowQuietly(win)
+            if let swTask = findMenuItem(axApp, titles: ["切换到任务", "Switch to Task"]) {
+                _ = axPress(swTask)
+                usleep(350_000)
+            }
+        }
+
+        if !modelCandidates.isEmpty {
+            _ = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: true)
         }
 
         let seed = "[gemini-subagents-pool slot=\(idx)/\(count) mount=\(mountDir)] 初始化子代理复用槽位，请仅回复 OK。"
@@ -2003,14 +2379,49 @@ if cmd == "prepare-task-pool" {
         }
         if let cid = newId {
             createdIds.append(cid)
+            // 观察 2.2s：若任务模式当前模型速报服务端错误卡片（如 1076），自动点“返回”清卡并尝试换模重试一次
+            let sawErr = waitUntil(timeoutSec: 2.2, intervalMs: 150) {
+                inspectFailedTurnError(win, dismissIfPresent: false).present
+            }
+            if sawErr {
+                let ft1 = inspectFailedTurnError(win, dismissIfPresent: true)
+                lastServerErr = ft1.message
+                if ft1.dismissed {
+                    let prevModel = readModelName(win)
+                    setAppMainWindowQuietly(win)
+                    if let nextItem = findMenuItem(axApp, titles: ["下一个模型", "Next Model"]) {
+                        _ = axPress(nextItem)
+                        _ = waitUntil(timeoutSec: 1.0, intervalMs: 80) {
+                            let cur = readModelName(win)
+                            return !cur.isEmpty && cur != prevModel
+                        }
+                    }
+                    let switchedModel = readModelName(win)
+                    if !switchedModel.isEmpty && switchedModel != prevModel && findComposerTextArea(win) != nil {
+                        let retrySent = writeAndSendPrompt(win, prompt: seed)
+                        if retrySent.ok {
+                            let sawErr2 = waitUntil(timeoutSec: 2.5, intervalMs: 150) {
+                                inspectFailedTurnError(win, dismissIfPresent: false).present
+                            }
+                            if sawErr2 {
+                                let ft2 = inspectFailedTurnError(win, dismissIfPresent: true)
+                                lastServerErr = ft2.message ?? lastServerErr
+                            } else {
+                                lastServerErr = nil
+                            }
+                        }
+                    }
+                }
+            }
         }
-        usleep(800_000)
+        usleep(600_000)
     }
 
+    let serverNote = lastServerErr != nil ? "；注意：Gemini.app 任务模式服务端返回错误: \(lastServerErr!)" : ""
     unlockAndEmit(HelperOutput(
         ok: !createdIds.isEmpty,
         code: createdIds.isEmpty ? 13 : 0,
-        message: "已预建 \(createdIds.count)/\(count) 个后台任务复用槽位（请确认已在 Gemini.app 设置 → 任务 → 关联的文件夹添加 \(mountDir)）",
+        message: "已预建 \(createdIds.count)/\(count) 个后台任务复用槽位（请确认已在 Gemini.app 设置 → 任务 → 关联的文件夹添加 \(mountDir)）\(serverNote)",
         conv_ids: createdIds
     ))
 }

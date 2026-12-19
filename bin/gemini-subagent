@@ -230,6 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pool = sub.add_parser("prepare-pool", help="为指定已关联父目录预建 6 个后台任务复用槽位")
     sp_pool.add_argument("--dir", required=True)
     sp_pool.add_argument("--count", type=int, default=6)
+    sp_pool.add_argument("--model", default="", help="可选逗号分隔任务模型候选列表（如 Carbon,Neon）")
 
     sp_wa = sub.add_parser("worktree-apply", help="将子代理临时 worktree 补丁安全合入主仓库并可选清理")
     sp_wa.add_argument("--run-id", required=True)
@@ -289,7 +290,8 @@ def main() -> int:
         return _emit({"ok": bool(ax.get("ok")), "ax_check": ax, "task_pool": pool, "state_dir": str(orch.state_dir)})
 
     if args.cmd == "prepare-pool":
-        res = orch.backend.prepare_task_pool(mount_dir=args.dir, count=args.count)
+        models = [m.strip() for m in args.model.split(",") if m.strip()] if args.model else None
+        res = orch.backend.prepare_task_pool(mount_dir=args.dir, count=args.count, model_candidates=models)
         if res.get("ok") and isinstance(res.get("conv_ids"), list):
             reg = orch.register_pool_slots(args.dir, res["conv_ids"])
             res["registered"] = reg

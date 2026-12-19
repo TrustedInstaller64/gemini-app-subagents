@@ -41,7 +41,7 @@ jobs:
             -framework ApplicationServices \
             src/ax_subagent_helper.swift \
             -o /tmp/gemini-ax-subagent-ci
-          /tmp/gemini-ax-subagent-ci --version
+          /tmp/gemini-ax-subagent-ci --version | grep -q '"version":"1.1.0"'
           /tmp/gemini-ax-subagent-ci --help | grep -q 'run-deep-research'
           /tmp/gemini-ax-subagent-ci --help | grep -q 'run-canvas'
           /tmp/gemini-ax-subagent-ci test-model-match --actual "Carbon 高" --target "Carbon" | grep -q '"model_matched":false'

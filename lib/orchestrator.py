@@ -362,9 +362,17 @@ class SubprocessAxBackend:
             args.append("--no-auto-launch")
         return self._exec(args, timeout_sec=timeout_sec + 30.0)
 
-    def prepare_task_pool(self, mount_dir: str, count: int = 6) -> Dict[str, Any]:
+    def prepare_task_pool(
+        self,
+        mount_dir: str,
+        count: int = 6,
+        model_candidates: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        args = ["prepare-task-pool", "--dir", mount_dir, "--count", str(int(count))]
+        if model_candidates:
+            args.extend(["--model", ",".join(model_candidates)])
         return self._exec(
-            ["prepare-task-pool", "--dir", mount_dir, "--count", str(int(count))],
+            args,
             timeout_sec=max(90.0, count * 25.0),
         )
 
@@ -924,9 +932,13 @@ class SubagentOrchestrator:
                 if not poll_res.get("ok"):
                     consecutive_poll_errors += 1
                     err_code = poll_res.get("code")
-                    if err_code in (10, 11, 12, 15) or consecutive_poll_errors >= 3:
+                    if err_code in (10, 11, 12, 15, 18) or consecutive_poll_errors >= 3:
                         record["status"] = "failed"
-                        record["error"] = f"任务槽位轮询失败: {poll_res.get('error') or f'code={err_code}'}"
+                        if err_code == 18:
+                            record["code"] = 18
+                            record["error"] = str(poll_res.get("error") or "Gemini.app 服务端回合错误 (code=18)")
+                        else:
+                            record["error"] = f"任务槽位轮询失败: {poll_res.get('error') or f'code={err_code}'}"
                         break
                     self.sleep_fn(poll_interval)
                     continue
