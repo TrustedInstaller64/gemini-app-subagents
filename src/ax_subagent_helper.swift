@@ -6,7 +6,7 @@ import Foundation
 
 // MARK: - Constants & JSON Output
 
-let kHelperVersion = "1.1.0"
+let kHelperVersion = "1.2.0"
 let kGeminiBundleID = "com.google.GeminiMacOS"
 
 struct HelperOutput: Codable {
@@ -247,76 +247,13 @@ func findMenuItem(_ axApp: AXUIElement, titles: [String]) -> AXUIElement? {
     }
 }
 
-/// 保护父窗口：若存在多个窗口，优先返回非主窗口作为后台 Worker；
-/// 若当前仅有 1 个主窗口（用户或父会话所在），则尝试通过菜单栏后台创建独立 Worker 窗口，并在建窗后归还前台焦点。
-func ensureDedicatedWorkerWindow(_ axApp: AXUIElement, forceNewWindow: Bool = false) -> (window: AXUIElement?, created: Bool, error: String?) {
-    let prevFrontApp = NSWorkspace.shared.frontmostApplication
-    func restoreFrontmostIfStolen() {
-        if let prev = prevFrontApp,
-           prev.bundleIdentifier != kGeminiBundleID,
-           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == kGeminiBundleID {
-            _ = prev.activate(options: [])
-        }
-    }
-
-    let beforeWins = getStandardWindows(axApp)
-    let mainWin = getMainWindow(axApp)
-
-    if !forceNewWindow && beforeWins.count >= 2 {
-        for w in beforeWins.reversed() {
-            if let mw = mainWin, CFEqual(w, mw) { continue }
-            return (w, false, nil)
-        }
-        return (beforeWins.last, false, nil)
-    }
-
-    if let newWinItem = findMenuItem(axApp, titles: ["新窗口", "新建窗口", "New Window"]) {
-        let beforeCount = beforeWins.count
-        if axPress(newWinItem) == .success {
-            let appeared = waitUntil(timeoutSec: 4.5, intervalMs: 100) {
-                getStandardWindows(axApp).count > beforeCount
-            }
-            if appeared {
-                restoreFrontmostIfStolen()
-                let afterWins = getStandardWindows(axApp)
-                // 通过 CFEqual 差集精准锁定本次新建窗口，彻底避免并发错选其他 Worker 窗口
-                if let exactNew = afterWins.first(where: { cand in
-                    !beforeWins.contains(where: { CFEqual($0, cand) })
-                }) {
-                    return (exactNew, true, nil)
-                }
-                for w in afterWins.reversed() {
-                    if let mw = mainWin, CFEqual(w, mw) { continue }
-                    return (w, true, nil)
-                }
-                return (afterWins.last, true, nil)
-            }
-        }
-    }
-
-    if beforeWins.isEmpty, let openItem = findMenuItem(axApp, titles: ["打开应用", "Open App", "Open Gemini"]) {
-        _ = axPress(openItem)
-        let appeared = waitUntil(timeoutSec: 4.5, intervalMs: 100) {
-            !getStandardWindows(axApp).isEmpty
-        }
-        restoreFrontmostIfStolen()
-        if appeared {
-            return (getStandardWindows(axApp).last, true, nil)
-        }
-    }
-
-    if let fallback = beforeWins.last {
-        return (fallback, false, nil)
-    }
-    return (nil, false, "未能定位或创建 Gemini.app 后台标准 Worker 窗口（AXStandardWindow）")
-}
-
 func hasSidebarCapability(_ win: AXUIElement) -> Bool {
     if findSidebarContainer(win) != nil { return true }
     return axFind(win, maxDepth: 10, pred: { axString($0, "AXIdentifier") == "sidebar_toggle" }) != nil
 }
 
-func ensureSidebarWindow(_ axApp: AXUIElement) -> (window: AXUIElement?, error: String?) {
+/// 全程复用 Gemini.app 唯一主窗口（100% 永不调用“新窗口 / New Window”，避免弹窗抢占桌面）。
+func ensurePrimaryMainWindow(_ axApp: AXUIElement) -> (window: AXUIElement?, created: Bool, error: String?) {
     let prevFrontApp = NSWorkspace.shared.frontmostApplication
     func restoreFrontmostIfStolen() {
         if let prev = prevFrontApp,
@@ -330,35 +267,47 @@ func ensureSidebarWindow(_ axApp: AXUIElement) -> (window: AXUIElement?, error: 
     let mainWin = getMainWindow(axApp)
     let sidebarWins = wins.filter { hasSidebarCapability($0) }
     if !sidebarWins.isEmpty {
-        // 若存在多个完整侧边栏窗口，优先非前台主窗；仅有一个完整侧边栏窗口时直接后台复用
-        if let nonMain = sidebarWins.reversed().first(where: { mw in
-            guard let curMain = mainWin else { return true }
-            return !CFEqual(mw, curMain)
-        }) {
-            return (nonMain, nil)
+        if let mw = mainWin, sidebarWins.contains(where: { CFEqual($0, mw) }) {
+            return (mw, false, nil)
         }
-        return (sidebarWins.first, nil)
+        return (sidebarWins.first, false, nil)
+    }
+
+    if let existing = mainWin ?? wins.first {
+        return (existing, false, nil)
     }
 
     if let openItem = findMenuItem(axApp, titles: ["打开应用", "Open App", "Open Gemini"]) {
         _ = axPress(openItem)
-        _ = waitUntil(timeoutSec: 4.5, intervalMs: 100) {
-            getStandardWindows(axApp).contains(where: { hasSidebarCapability($0) })
+        let appeared = waitUntil(timeoutSec: 4.5, intervalMs: 100) {
+            !getStandardWindows(axApp).isEmpty
         }
         restoreFrontmostIfStolen()
-        if let found = getStandardWindows(axApp).first(where: { hasSidebarCapability($0) }) {
-            return (found, nil)
+        if appeared {
+            let afterWins = getStandardWindows(axApp)
+            let picked = afterWins.first(where: { hasSidebarCapability($0) }) ?? afterWins.first
+            return (picked, false, nil)
         }
     }
 
-    let fallback = ensureDedicatedWorkerWindow(axApp, forceNewWindow: false)
-    return (fallback.window, fallback.error)
+    return (nil, false, "未能定位或唤出 Gemini.app 后台主窗口（AXStandardWindow）")
+}
+
+func ensureDedicatedWorkerWindow(_ axApp: AXUIElement, forceNewWindow: Bool = false) -> (window: AXUIElement?, created: Bool, error: String?) {
+    _ = forceNewWindow
+    return ensurePrimaryMainWindow(axApp)
+}
+
+func ensureSidebarWindow(_ axApp: AXUIElement) -> (window: AXUIElement?, error: String?) {
+    let res = ensurePrimaryMainWindow(axApp)
+    return (res.window, res.error)
 }
 
 func closeWorkerWindowSafely(_ axApp: AXUIElement, _ window: AXUIElement) {
+    // 绝不关闭用户主窗口（带侧边栏的完整主窗或唯一标准窗）
+    if hasSidebarCapability(window) { return }
     let wins = getStandardWindows(axApp)
-    // 保留用户主窗口与至少 1 个常驻后台 Worker 标准窗口，避免反复开关窗口造成焦点闪烁
-    guard wins.count > 2 else { return }
+    guard wins.count > 1 else { return }
     if let closeBtn = asAXUIElement(axAttr(window, kAXCloseButtonAttribute)) {
         _ = axPress(closeBtn)
     }
@@ -382,7 +331,7 @@ func pressWindowNewChatButton(_ axApp: AXUIElement, _ win: AXUIElement) {
     }
 }
 
-/// 在目标后台窗口中精准开启全新空白临时对话（优先直点窗口内 tempChat_button，杜绝菜单错打主窗口）。
+/// 在主窗口后台精准开启全新空白临时对话（先回到空白新对话对话态，再直点窗口内 tempChat_button）。
 @discardableResult
 func activateFreshTemporaryChat(_ axApp: AXUIElement, _ win: AXUIElement) -> Bool {
     func isTempComposer(_ w: AXUIElement) -> Bool {
@@ -395,13 +344,28 @@ func activateFreshTemporaryChat(_ axApp: AXUIElement, _ win: AXUIElement) -> Boo
         return false
     }
 
-    // 若已在非空临时对话中，先点新对话清空再切回全新空白临时对话
-    if isTempComposer(win) && countCopyButtons(win) > 0 {
+    func findTempChatButton(_ w: AXUIElement) -> AXUIElement? {
+        return axFind(w, maxDepth: 15) { el in
+            if axString(el, "AXIdentifier") == "tempChat_button" { return true }
+            guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+            let d = axString(el, kAXDescriptionAttribute).lowercased()
+            let t = axString(el, kAXTitleAttribute).lowercased()
+            return d.contains("临时对话") || t.contains("临时对话") || d.contains("temporary chat") || t.contains("temporary chat")
+        }
+    }
+
+    // 若当前不在空白临时对话（例如停留在历史对话、任务槽位或非空临时对话），先回到新对话并切回对话模式
+    if !isTempComposer(win) || countCopyButtons(win) > 0 {
         pressWindowNewChatButton(axApp, win)
+        if let askBtn = axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-ask" }) {
+            _ = axPress(askBtn)
+            usleep(250_000)
+        }
     }
 
     if !isTempComposer(win) {
-        if let tempBtn = axFind(win, maxDepth: 14, pred: { axString($0, "AXIdentifier") == "tempChat_button" }) {
+        _ = waitUntil(timeoutSec: 1.5, intervalMs: 80) { findTempChatButton(win) != nil }
+        if let tempBtn = findTempChatButton(win) {
             _ = axPress(tempBtn)
             if waitUntil(timeoutSec: 2.5, intervalMs: 80, cond: { isTempComposer(win) }) {
                 return true
@@ -500,6 +464,10 @@ func normalizeModelTokens(_ raw: String) -> [String] {
         ("低", " low "),
         ("标准", " low "),
         ("自动", " auto "),
+        ("碳", " carbon "),
+        ("氖", " neon "),
+        ("氢", " hydrogen "),
+        ("氦", " helium "),
     ]
     for (k, v) in zhMap {
         s = s.replacingOccurrences(of: k, with: v)
@@ -513,7 +481,7 @@ func parseModelSpec(_ raw: String) -> ModelSpec {
     if tokens.isEmpty {
         return ModelSpec(family: "", tier: "default")
     }
-    let knownFamilies: Set<String> = ["carbon", "neon", "hydrogen", "auto", "pro", "flash", "ultra"]
+    let knownFamilies: Set<String> = ["carbon", "neon", "hydrogen", "helium", "auto", "pro", "flash", "ultra"]
     var family = ""
     for tok in tokens {
         if knownFamilies.contains(tok) {
@@ -1348,19 +1316,19 @@ guard let app = runRes.app else {
 let axApp = AXUIElementCreateApplication(app.processIdentifier)
 
 if cmd == "ensure-worker-window" {
-    let forceNew = hasFlag("--new")
+    _ = hasFlag("--new")
     let uiLockFd = acquireUiDispatchLock()
-    let res = ensureDedicatedWorkerWindow(axApp, forceNewWindow: forceNew)
+    let res = ensurePrimaryMainWindow(axApp)
     let winCount = getStandardWindows(axApp).count
     let winTitle = res.window.map { axString($0, kAXTitleAttribute) }
     releaseUiDispatchLock(uiLockFd)
     guard res.window != nil else {
-        emitAndExit(HelperOutput(ok: false, code: 12, error: res.error ?? "创建后台工作窗口失败", app_auto_launched: runRes.launched))
+        emitAndExit(HelperOutput(ok: false, code: 12, error: res.error ?? "定位主工作窗口失败", app_auto_launched: runRes.launched))
     }
     emitAndExit(HelperOutput(
         ok: true,
         code: 0,
-        message: res.created ? "已后台创建独立 Worker 窗口（父窗口受保护）" : "已复用现有后台 Worker 窗口",
+        message: "已定位并复用 Gemini.app 唯一主窗口（不新建弹窗）",
         app_auto_launched: runRes.launched,
         window_count: winCount,
         worker_window_title: winTitle
@@ -1380,29 +1348,35 @@ if cmd == "run-temp-chat" {
         .filter { !$0.isEmpty }
     let closeWin = hasFlag("--close-window")
 
-    // 仅锁住“建新窗 -> 临时对话 -> 切模型 -> 发送” UI 派发临界区，发送完成后立即释放锁支持多窗并发推理
+    // 单主窗口全程持有 ax_ui.lock 串行排队，彻底杜绝多路并发冲撞与新建小窗口抢占桌面
     var uiLockFd = acquireUiDispatchLock()
-    let winRes = ensureDedicatedWorkerWindow(axApp, forceNewWindow: true)
+    let winRes = ensurePrimaryMainWindow(axApp)
     guard let win = winRes.window else {
         releaseUiDispatchLock(uiLockFd)
-        emitAndExit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法创建临时对话后台窗口"))
+        emitAndExit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位 Gemini.app 主窗口"))
     }
 
     var startModelToRestore = ""
     var modelRestored = false
     func cleanupAndEmit(_ out: HelperOutput) -> Never {
+        var tempRestoreLockFd: Int32 = -1
+        if uiLockFd < 0 {
+            tempRestoreLockFd = acquireUiDispatchLock()
+        }
+        if !modelRestored && !startModelToRestore.isEmpty {
+            restoreModelIfChanged(axApp, win, originalModel: startModelToRestore)
+            modelRestored = true
+        }
+        if closeWin && out.ok && countCopyButtons(win) > 0 {
+            // 常规收尾清空刚跑完的临时对话画面，让主窗口回到干净新对话页且绝不关闭主窗口
+            pressWindowNewChatButton(axApp, win)
+        }
+        if tempRestoreLockFd >= 0 {
+            releaseUiDispatchLock(tempRestoreLockFd)
+        }
         if uiLockFd >= 0 {
             releaseUiDispatchLock(uiLockFd)
             uiLockFd = -1
-        }
-        if !modelRestored && !startModelToRestore.isEmpty {
-            let restoreFd = acquireUiDispatchLock()
-            restoreModelIfChanged(axApp, win, originalModel: startModelToRestore)
-            releaseUiDispatchLock(restoreFd)
-            modelRestored = true
-        }
-        if closeWin && winRes.created {
-            closeWorkerWindowSafely(axApp, win)
         }
         emitAndExit(out)
     }
@@ -1419,8 +1393,6 @@ if cmd == "run-temp-chat" {
     }()
 
     let sendRes = writeAndSendPrompt(win, prompt: prompt)
-    releaseUiDispatchLock(uiLockFd)
-    uiLockFd = -1
 
     if !sendRes.ok {
         cleanupAndEmit(HelperOutput(
@@ -1550,36 +1522,36 @@ if cmd == "run-deep-research" {
         emitAndExit(HelperOutput(ok: false, code: 2, error: "run-deep-research --phase 仅支持 plan | confirm | auto"))
     }
     let timeoutSec = Double(argValue("--timeout-sec") ?? "900") ?? 900.0
-    let closeWin = hasFlag("--close-window")
+    _ = hasFlag("--close-window")
     let modelCandidates = (argValue("--model") ?? "Carbon High,Carbon 高,Neon High,Neon 高")
         .split(separator: ",")
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
 
     var uiLockFd = acquireUiDispatchLock()
-    let mainWinBefore = getMainWindow(axApp)
-    let winRes = ensureDedicatedWorkerWindow(axApp, forceNewWindow: phase != "confirm")
+    let winRes = ensurePrimaryMainWindow(axApp)
     guard let win = winRes.window else {
         releaseUiDispatchLock(uiLockFd)
-        emitAndExit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位 Deep Research 后台窗口", app_auto_launched: runRes.launched))
+        emitAndExit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位 Deep Research 主窗口", app_auto_launched: runRes.launched))
     }
 
     var startModelToRestore = ""
     var modelRestored = false
     func finishDr(_ out: HelperOutput, keepWindowForConfirm: Bool = false) -> Never {
+        var tempRestoreLockFd: Int32 = -1
+        if uiLockFd < 0 {
+            tempRestoreLockFd = acquireUiDispatchLock()
+        }
+        if !keepWindowForConfirm && !modelRestored && !startModelToRestore.isEmpty {
+            restoreModelIfChanged(axApp, win, originalModel: startModelToRestore)
+            modelRestored = true
+        }
+        if tempRestoreLockFd >= 0 {
+            releaseUiDispatchLock(tempRestoreLockFd)
+        }
         if uiLockFd >= 0 {
             releaseUiDispatchLock(uiLockFd)
             uiLockFd = -1
-        }
-        if !keepWindowForConfirm && !modelRestored && !startModelToRestore.isEmpty {
-            let restoreFd = acquireUiDispatchLock()
-            restoreModelIfChanged(axApp, win, originalModel: startModelToRestore)
-            releaseUiDispatchLock(restoreFd)
-            modelRestored = true
-        }
-        let isMainWin = mainWinBefore.map { CFEqual($0, win) } ?? false
-        if closeWin && !keepWindowForConfirm && (winRes.created || (phase == "confirm" && !isMainWin)) {
-            closeWorkerWindowSafely(axApp, win)
         }
         emitAndExit(out)
     }
@@ -1650,9 +1622,6 @@ if cmd == "run-deep-research" {
             return false
         }
 
-        releaseUiDispatchLock(uiLockFd)
-        uiLockFd = -1
-
         let planReady = waitUntil(timeoutSec: min(120.0, timeoutSec), intervalMs: 400) {
             if findStartResearchButton(win) != nil { return true }
             var nodes: [String] = []
@@ -1704,8 +1673,6 @@ if cmd == "run-deep-research" {
                 conv_id: trackedConvId
             ), keepWindowForConfirm: true)
         }
-
-        uiLockFd = acquireUiDispatchLock()
     } else {
         if let cid = trackedConvId, !cid.isEmpty {
             if ensureSidebarOpen(win), let slot = findSidebarConv(win, convId: cid) {
@@ -1733,8 +1700,6 @@ if cmd == "run-deep-research" {
         _ = axPress(editBtn)
         usleep(350_000)
         let editSend = writeAndSendPrompt(win, prompt: editPrompt)
-        releaseUiDispatchLock(uiLockFd)
-        uiLockFd = -1
         if !editSend.ok {
             finishDr(HelperOutput(
                 ok: false,
@@ -1799,7 +1764,6 @@ if cmd == "run-deep-research" {
         var updatedPlanTexts: [String] = []
         collectContentTexts(findContentContainer(win), maxDepth: 18, out: &updatedPlanTexts)
         capturedPlan = updatedPlanTexts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        uiLockFd = acquireUiDispatchLock()
     }
 
     guard let startBtn = findStartResearchButton(win) else {
@@ -1818,10 +1782,8 @@ if cmd == "run-deep-research" {
 
     _ = axPress(startBtn)
     usleep(500_000)
-    releaseUiDispatchLock(uiLockFd)
-    uiLockFd = -1
 
-    // 后台长轮询直到 Deep Research 完成（Canvas 与无 Canvas 新增正文双稳态收敛 + 限流/配额早退）
+    // 单主窗口全程持锁等待 Deep Research 完成（Canvas 与无 Canvas 新增正文双稳态收敛 + 限流/配额早退）
     let deadline = CFAbsoluteTimeGetCurrent() + timeoutSec
     var canvasReadyTicks = 0
     var textStableTicks = 0
@@ -1888,7 +1850,6 @@ if cmd == "run-deep-research" {
         usleep(1_000_000)
     }
 
-    uiLockFd = acquireUiDispatchLock()
     let canvasRes = extractCanvasContent(win, preferCode: false)
     var bodyTexts: [String] = []
     collectContentTexts(findContentContainer(win), maxDepth: 20, out: &bodyTexts)
@@ -1897,8 +1858,6 @@ if cmd == "run-deep-research" {
         .filter { !$0.isEmpty && !preStartSet.contains($0) }
         .joined(separator: "\n")
     let finalReport = (canvasRes.content?.isEmpty == false) ? canvasRes.content! : deltaFallback
-    releaseUiDispatchLock(uiLockFd)
-    uiLockFd = -1
 
     if !finished {
         finishDr(HelperOutput(
@@ -1936,34 +1895,36 @@ if cmd == "run-canvas" {
     }
     let timeoutSec = Double(argValue("--timeout-sec") ?? "300") ?? 300.0
     let preferCode = !hasFlag("--no-prefer-code")
-    let closeWin = hasFlag("--close-window")
+    _ = hasFlag("--close-window")
     let modelCandidates = (argValue("--model") ?? "Carbon High,Carbon 高,Neon High,Neon 高")
         .split(separator: ",")
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
 
     var uiLockFd = acquireUiDispatchLock()
-    let winRes = ensureDedicatedWorkerWindow(axApp, forceNewWindow: true)
+    let winRes = ensurePrimaryMainWindow(axApp)
     guard let win = winRes.window else {
         releaseUiDispatchLock(uiLockFd)
-        emitAndExit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法创建 Canvas 后台窗口", app_auto_launched: runRes.launched))
+        emitAndExit(HelperOutput(ok: false, code: 12, error: winRes.error ?? "无法定位 Canvas 主窗口", app_auto_launched: runRes.launched))
     }
 
     var startModelToRestore = ""
     var modelRestored = false
     func finishCanvas(_ out: HelperOutput) -> Never {
+        var tempRestoreLockFd: Int32 = -1
+        if uiLockFd < 0 {
+            tempRestoreLockFd = acquireUiDispatchLock()
+        }
+        if !modelRestored && !startModelToRestore.isEmpty {
+            restoreModelIfChanged(axApp, win, originalModel: startModelToRestore)
+            modelRestored = true
+        }
+        if tempRestoreLockFd >= 0 {
+            releaseUiDispatchLock(tempRestoreLockFd)
+        }
         if uiLockFd >= 0 {
             releaseUiDispatchLock(uiLockFd)
             uiLockFd = -1
-        }
-        if !modelRestored && !startModelToRestore.isEmpty {
-            let restoreFd = acquireUiDispatchLock()
-            restoreModelIfChanged(axApp, win, originalModel: startModelToRestore)
-            releaseUiDispatchLock(restoreFd)
-            modelRestored = true
-        }
-        if closeWin && winRes.created {
-            closeWorkerWindowSafely(axApp, win)
         }
         emitAndExit(out)
     }
@@ -1978,8 +1939,6 @@ if cmd == "run-canvas" {
     let beforeSet = Set(beforeTexts)
 
     let sendRes = writeAndSendPrompt(win, prompt: prompt)
-    releaseUiDispatchLock(uiLockFd)
-    uiLockFd = -1
 
     if !sendRes.ok {
         finishCanvas(HelperOutput(
@@ -2080,13 +2039,10 @@ if cmd == "run-canvas" {
         usleep(400_000)
     }
 
-    uiLockFd = acquireUiDispatchLock()
     let canvasRes = extractCanvasContent(win, preferCode: preferCode)
     var chatTexts: [String] = []
     collectContentTexts(findContentContainer(win), out: &chatTexts)
     let chatJoined = filterCanvasAssistantDelta(chatTexts).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    releaseUiDispatchLock(uiLockFd)
-    uiLockFd = -1
 
     let finalOut = (canvasRes.content?.isEmpty == false) ? canvasRes.content! : chatJoined
     if !finished {

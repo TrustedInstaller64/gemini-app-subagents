@@ -167,8 +167,8 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(res["status"], "completed")
             self.assertEqual(res["completed_count"], 8)
-            self.assertLessEqual(backend.peak_chat, 6)
-            self.assertGreaterEqual(backend.peak_chat, 2)
+            # v1.2.0 单主窗口架构下，多线程 chat 任务通过进程内主窗口锁严格串行排队无重叠
+            self.assertEqual(backend.peak_chat, 1)
             for call in backend.chat_calls:
                 self.assertEqual(call["model_candidates"][0], "Carbon High")
                 self.assertIn(LEAF_MARKER, call["prompt"])
@@ -865,6 +865,77 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
             self.assertIn("1076", ag.get("error", ""))
             self.assertNotIn("safety_block", ag)
             self.assertEqual(backend.poll_calls, 1)
+
+    def test_parallel_chat_strictly_serialized_on_single_main_window_without_overlap(self) -> None:
+        class TimedChatBackend(MockAxBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.intervals: List[tuple] = []
+
+            def run_temp_chat(
+                self,
+                prompt_file: str,
+                model_candidates: List[str],
+                timeout_sec: float,
+                close_window: bool = True,
+            ) -> Dict[str, Any]:
+                enter_ts = time.monotonic()
+                with self.lock:
+                    self.active_chat += 1
+                    self.peak_chat = max(self.peak_chat, self.active_chat)
+                try:
+                    time.sleep(0.05)
+                    exit_ts = time.monotonic()
+                    with self.lock:
+                        self.intervals.append((enter_ts, exit_ts))
+                    return {
+                        "ok": True,
+                        "code": 0,
+                        "model_actual": model_candidates[0] if model_candidates else "Carbon High",
+                        "response": "SERIALIZED_OK",
+                    }
+                finally:
+                    with self.lock:
+                        self.active_chat -= 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = TimedChatBackend()
+            orch = SubagentOrchestrator(settings=self._make_settings(tmp), backend=backend, sleep_fn=lambda _: None)
+            tasks = [
+                {"role": f"reviewer-{i}", "task_type": "deep-review", "mode": "chat", "prompt": f"盲审切片 {i}"}
+                for i in range(3)
+            ]
+            res = orch.spawn_parallel(tasks=tasks, max_concurrency=3, wait_seconds=10)
+            self.assertTrue(res["ok"], msg=str(res))
+            self.assertEqual(res["completed_count"], 3)
+            self.assertEqual(backend.peak_chat, 1)
+            ordered = sorted(backend.intervals, key=lambda x: x[0])
+            self.assertEqual(len(ordered), 3)
+            for i in range(len(ordered) - 1):
+                self.assertLessEqual(
+                    ordered[i][1],
+                    ordered[i + 1][0],
+                    msg=f"检测到单主窗口并发重叠: {ordered}",
+                )
+
+    def test_doctor_sh_missing_binary_does_not_fail_unbound_variable_under_bash32(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp) / "fake_plugin"
+            (fake_root / "scripts").mkdir(parents=True, exist_ok=True)
+            (fake_root / "bin").mkdir(parents=True, exist_ok=True)
+            (fake_root / "lib").mkdir(parents=True, exist_ok=True)
+            (fake_root / "scripts" / "doctor.sh").write_text(
+                (PLUGIN_ROOT / "scripts" / "doctor.sh").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            cp = subprocess.run(
+                ["/bin/bash", str(fake_root / "scripts" / "doctor.sh")],
+                text=True,
+                capture_output=True,
+            )
+            combined = (cp.stdout or "") + "\n" + (cp.stderr or "")
+            self.assertNotIn("unbound variable", combined, msg=combined)
+            self.assertIn("缺少可执行 Swift 二进制", combined)
 
 
 if __name__ == "__main__":

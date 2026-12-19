@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-19
+
+### Changed
+- **单主窗口无弹窗复用架构（100% 移除 `New Window` 弹窗路径）**：新增 `ensurePrimaryMainWindow`，`ensureDedicatedWorkerWindow` 与 `ensureSidebarWindow` 全部统一复用 `Gemini.app` 唯一带侧边栏主窗口（仅在完全无窗时唤出主窗并立即归还前台焦点），`closeWorkerWindowSafely` 永不关闭主窗口或唯一标准窗，彻底消除每次派发弹出独立小窗口抢占桌面的问题。
+- **单主窗口全程持锁排队与防重入自死锁**：`run-temp-chat`、`run-canvas`、`run-deep-research` 全程持有同一把 `ax_ui.lock` 直至收尾在锁内完成 `restoreModelIfChanged`（及 `run-temp-chat` 带 `--close-window` 时清屏回新对话页）后统一释放，彻底杜绝中途解锁冲突与重入自死锁。
+- **Python 编排器进程内主窗口互斥排队**：`SubagentOrchestrator` 新增纯内存 `threading.Lock()`（`_inproc_window_lock`）保护 `chat` / `canvas` / `deep_research` 叶子调用，使 `parallel` / `review_cluster` 多线程任务先在内存排队再启动子进程独立计算 `timeout_sec`，既防止排队耗时挤占单路超时，又避免父子进程 `flock` 互锁。
+
+### Added
+- **中文元素模型名双端同构支持**：Swift `normalizeModelTokens`/`parseModelSpec` 与 Python `lib/model_router.py` 同步新增 `碳 → carbon`、`氖 → neon`、`氢 → hydrogen`、`氦 → helium` 解析支持（含 `helium` 模型族）。
+
+### Fixed
+- **强化 `activateFreshTemporaryChat`**：当主窗口当前停留在历史对话、任务槽位或非空临时对话时，先点击新对话并切回 `chat-input-mode-ask` 对话态，再等待并直点 `tempChat_button`。
+- **修复 `scripts/doctor.sh` 第 41 行 Bash 3.2 `set -u` 变量边界**：将 `$AX_BIN（` 修正为 `${AX_BIN}（`，避免未编译目录在 macOS 默认 Bash 3.2 下误报 `unbound variable`。
+
 ## [1.1.0] - 2026-12-19
 
 ### Added

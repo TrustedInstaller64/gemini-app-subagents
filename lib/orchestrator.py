@@ -428,6 +428,9 @@ class SubagentOrchestrator:
         self._active_runs: Dict[str, Dict[str, Any]] = {}
         self._run_events: Dict[str, threading.Event] = {}
         self._pool_thread_lock = threading.Lock()
+        # 进程内单主窗口排队锁：确保多线程 chat / canvas / deep_research 先在内存排队再启动子进程独立计时，
+        # 绝不在父进程对 ax_ui.lock 执行 flock（避免与子进程 Swift 内部 flock 互锁）。
+        self._inproc_window_lock = threading.Lock()
         self._last_ui_dispatch_ts = 0.0
 
     @contextmanager
@@ -500,6 +503,50 @@ class SubagentOrchestrator:
 
     def _save_leases_unlocked(self, leases: Dict[str, Dict[str, Any]]) -> None:
         self._atomic_write_json(self._leases_file(), leases)
+
+    def run_deep_research(
+        self,
+        phase: str = "auto",
+        prompt_file: str = "",
+        conv_id: str = "",
+        edit_prompt_file: str = "",
+        model_candidates: Optional[List[str]] = None,
+        timeout_sec: float = 900.0,
+        close_window: bool = False,
+        no_auto_launch: bool = False,
+    ) -> Dict[str, Any]:
+        """进程内主窗口互斥排队执行原生 Deep Research，轮到执行时再启动子进程独立计算超时。"""
+        with self._inproc_window_lock:
+            return self.backend.run_deep_research(
+                phase=phase,
+                prompt_file=prompt_file,
+                conv_id=conv_id,
+                edit_prompt_file=edit_prompt_file,
+                model_candidates=model_candidates,
+                timeout_sec=timeout_sec,
+                close_window=close_window,
+                no_auto_launch=no_auto_launch,
+            )
+
+    def run_canvas(
+        self,
+        prompt_file: str,
+        model_candidates: Optional[List[str]] = None,
+        prefer_code: bool = True,
+        timeout_sec: float = 300.0,
+        close_window: bool = True,
+        no_auto_launch: bool = False,
+    ) -> Dict[str, Any]:
+        """进程内主窗口互斥排队执行右侧 Canvas 源码/内容提取，轮到执行时再启动子进程独立计算超时。"""
+        with self._inproc_window_lock:
+            return self.backend.run_canvas(
+                prompt_file=prompt_file,
+                model_candidates=model_candidates,
+                prefer_code=prefer_code,
+                timeout_sec=timeout_sec,
+                close_window=close_window,
+                no_auto_launch=no_auto_launch,
+            )
 
     def register_pool_slots(self, mount_dir: str, conv_ids: List[str]) -> Dict[str, Any]:
         key = str(Path(os.path.expanduser(mount_dir)).resolve())
@@ -786,14 +833,15 @@ class SubagentOrchestrator:
             pfile.write_text(prompt_text, encoding="utf-8")
 
             def _call_chat() -> Dict[str, Any]:
-                with self._ui_dispatch_lock():
-                    pass
-                return self.backend.run_temp_chat(
-                    prompt_file=str(pfile),
-                    model_candidates=model_plan["candidate_chain"],
-                    timeout_sec=timeout_sec,
-                    close_window=bool(self.settings.get("close_temp_chat_window_on_done", True)),
-                )
+                with self._inproc_window_lock:
+                    with self._ui_dispatch_lock():
+                        pass
+                    return self.backend.run_temp_chat(
+                        prompt_file=str(pfile),
+                        model_candidates=model_plan["candidate_chain"],
+                        timeout_sec=timeout_sec,
+                        close_window=bool(self.settings.get("close_temp_chat_window_on_done", True)),
+                    )
 
             res = self._run_with_rate_limit_retry(_call_chat)
             record["finished_at"] = _now_iso()

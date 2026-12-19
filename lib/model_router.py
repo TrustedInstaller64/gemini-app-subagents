@@ -58,8 +58,12 @@ _ZH_TIER_MAP: List[Tuple[str, str]] = [
     ("低", " low "),
     ("标准", " low "),
     ("自动", " auto "),
+    ("碳", " carbon "),
+    ("氖", " neon "),
+    ("氢", " hydrogen "),
+    ("氦", " helium "),
 ]
-_KNOWN_FAMILIES = {"carbon", "neon", "hydrogen", "auto", "pro", "flash", "ultra"}
+_KNOWN_FAMILIES = {"carbon", "neon", "hydrogen", "helium", "auto", "pro", "flash", "ultra"}
 
 
 def parse_model_spec(raw: str) -> Tuple[str, str]:

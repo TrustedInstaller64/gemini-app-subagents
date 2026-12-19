@@ -78,6 +78,10 @@ class TestModelRouter(unittest.TestCase):
         self.assertEqual(parse_model_spec("Carbon 标准"), ("carbon", "low"))
         self.assertEqual(parse_model_spec("Neon 极高"), ("neon", "xhigh"))
         self.assertEqual(parse_model_spec("Hydrogen"), ("hydrogen", "default"))
+        self.assertEqual(parse_model_spec("碳 高"), ("carbon", "high"))
+        self.assertEqual(parse_model_spec("氖 高"), ("neon", "high"))
+        self.assertEqual(parse_model_spec("氢"), ("hydrogen", "default"))
+        self.assertEqual(parse_model_spec("氦"), ("helium", "default"))
         self.assertEqual(parse_model_spec("自动"), ("auto", "default"))
         self.assertEqual(parse_model_spec(""), ("", "default"))
 
@@ -126,7 +130,7 @@ class TestModelRouter(unittest.TestCase):
             cp_ver = subprocess.run([str(bin_path), "--version"], text=True, capture_output=True, check=True)
             ver_data = json.loads(cp_ver.stdout)
             self.assertTrue(ver_data["ok"])
-            self.assertEqual(ver_data["version"], "1.1.0")
+            self.assertEqual(ver_data["version"], "1.2.0")
 
             cp_help = subprocess.run([str(bin_path), "--help"], text=True, capture_output=True, check=True)
             help_data = json.loads(cp_help.stdout)
@@ -151,6 +155,13 @@ class TestModelRouter(unittest.TestCase):
                 ("Neon 高", "Neon High", False, True),
                 ("Neon", "Neon High", True, True),
                 ("Neon 高", "Carbon High", True, False),
+                ("碳 高", "Carbon High", False, True),
+                ("碳 高", "Carbon", False, False),
+                ("碳 高", "Carbon", True, True),
+                ("氖 高", "Neon High", False, True),
+                ("氖 高", "Neon", False, False),
+                ("氢", "Hydrogen", False, True),
+                ("氦", "Helium", False, True),
             ]
             for actual, target, task_mode, expected in cases:
                 cmd = [str(bin_path), "test-model-match", "--actual", actual, "--target", target]

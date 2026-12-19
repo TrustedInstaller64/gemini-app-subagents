@@ -38,7 +38,7 @@ if [[ -x "$AX_BIN" ]]; then
     warn "Swift AX 控制器可执行，但环境未完全就绪: $AX_JSON"
   fi
 else
-  fail "缺少可执行 Swift 二进制: $AX_BIN（请运行 bash scripts/setup.sh）"
+  fail "缺少可执行 Swift 二进制: ${AX_BIN}（请运行 bash scripts/setup.sh）"
 fi
 
 MCP_CHECK="$(python3 - "$PLUGIN_DIR" <<'PY'

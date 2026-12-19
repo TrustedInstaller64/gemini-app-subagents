@@ -41,7 +41,7 @@ jobs:
             -framework ApplicationServices \
             src/ax_subagent_helper.swift \
             -o /tmp/gemini-ax-subagent-ci
-          /tmp/gemini-ax-subagent-ci --version | grep -q '"version":"1.1.0"'
+          /tmp/gemini-ax-subagent-ci --version | grep -q '"version":"1.2.0"'
           /tmp/gemini-ax-subagent-ci --help | grep -q 'run-deep-research'
           /tmp/gemini-ax-subagent-ci --help | grep -q 'run-canvas'
           /tmp/gemini-ax-subagent-ci test-model-match --actual "Carbon 高" --target "Carbon" | grep -q '"model_matched":false'
@@ -49,6 +49,10 @@ jobs:
           /tmp/gemini-ax-subagent-ci test-model-match --actual "Carbon 高" --target "Carbon" --task-mode | grep -q '"model_matched":true'
           /tmp/gemini-ax-subagent-ci test-model-match --actual "Neon 高" --target "Neon" | grep -q '"model_matched":false'
           /tmp/gemini-ax-subagent-ci test-model-match --actual "Neon 高" --target "Neon High" | grep -q '"model_matched":true'
+          /tmp/gemini-ax-subagent-ci test-model-match --actual "碳 高" --target "Carbon High" | grep -q '"model_matched":true'
+          /tmp/gemini-ax-subagent-ci test-model-match --actual "氖 高" --target "Neon" | grep -q '"model_matched":false'
+          /tmp/gemini-ax-subagent-ci test-model-match --actual "氢" --target "Hydrogen" | grep -q '"model_matched":true'
+          /tmp/gemini-ax-subagent-ci test-model-match --actual "氦" --target "Helium" | grep -q '"model_matched":true'
           rm -f /tmp/gemini-ax-subagent-ci
 
       - name: Run unit tests on macOS system Python 3.9+

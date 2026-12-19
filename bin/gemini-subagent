@@ -421,7 +421,7 @@ def main() -> int:
                 efile = str(ef)
                 temp_files.append(ef)
             return _emit(
-                orch.backend.run_deep_research(
+                orch.run_deep_research(
                     phase=args.phase,
                     prompt_file=pfile,
                     conv_id=args.conv_id,
@@ -451,7 +451,7 @@ def main() -> int:
         pf.write_text(prompt, encoding="utf-8")
         try:
             return _emit(
-                orch.backend.run_canvas(
+                orch.run_canvas(
                     prompt_file=str(pf),
                     model_candidates=models,
                     prefer_code=not bool(args.no_prefer_code),
