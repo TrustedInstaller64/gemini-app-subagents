@@ -39,7 +39,7 @@ DEFAULT_ROUTING: Dict[str, Dict[str, Any]] = {
     },
     "writing": {
         "primary": "Hydrogen",
-        "fallbacks": ["Carbon High", "Carbon", "Neon"],
+        "fallbacks": ["Helium", "Carbon High", "Carbon", "Neon"],
         "description": "文档、降 AIGC 率、自然语言表述固定 Hydrogen",
     },
     "general": {
@@ -64,6 +64,29 @@ _ZH_TIER_MAP: List[Tuple[str, str]] = [
     ("氦", " helium "),
 ]
 _KNOWN_FAMILIES = {"carbon", "neon", "hydrogen", "helium", "auto", "pro", "flash", "ultra"}
+_TASK_FAMILY_DISPLAY: Dict[str, str] = {
+    "carbon": "Carbon",
+    "neon": "Neon",
+    "hydrogen": "Hydrogen",
+    "helium": "Helium",
+    "pro": "Pro",
+    "flash": "Flash",
+    "ultra": "Ultra",
+}
+
+
+def normalize_task_mode_candidates(candidates: List[str]) -> List[str]:
+    """将模型候选链归一化为任务模式纯模型名（剥离思考深度后缀、过滤 auto 并按 family 保序去重）。"""
+    out: List[str] = []
+    seen_families: set[str] = set()
+    for raw in candidates:
+        fam, _ = parse_model_spec(str(raw or ""))
+        if not fam or fam == "auto":
+            continue
+        if fam not in seen_families:
+            seen_families.add(fam)
+            out.append(_TASK_FAMILY_DISPLAY.get(fam, fam.capitalize()))
+    return out
 
 
 def parse_model_spec(raw: str) -> Tuple[str, str]:
@@ -283,6 +306,7 @@ def resolve_model_plan(
     explicit_model: str = "",
     with_arch_guide: Optional[bool] = None,
     settings: Optional[Dict[str, Any]] = None,
+    execution_mode: str = "chat",
 ) -> Dict[str, Any]:
     cfg = settings if isinstance(settings, dict) else load_settings()
     routing = cfg.get("model_routing") or DEFAULT_ROUTING
@@ -299,6 +323,18 @@ def resolve_model_plan(
         fallbacks = [str(m) for m in rule.get("fallbacks", [])]
         reason = str(rule.get("description") or f"按 {canonical} 规则自动选择 {primary}")
 
+    candidate_chain = [primary] + [m for m in fallbacks if m.lower() != primary.lower()]
+    if (execution_mode or "chat").strip().lower() == "task":
+        task_chain = normalize_task_mode_candidates(candidate_chain)
+        if task_chain:
+            primary = task_chain[0]
+            fallbacks = task_chain[1:]
+            candidate_chain = task_chain
+        else:
+            primary = ""
+            fallbacks = []
+            candidate_chain = []
+
     need_arch = (canonical == "code") if with_arch_guide is None else bool(with_arch_guide)
     arch_advisor = str(rule.get("arch_advisor") or "Carbon High") if need_arch else ""
     arch_fallbacks = [str(m) for m in rule.get("arch_advisor_fallbacks", ["Neon High", "Carbon"])] if need_arch else []
@@ -307,7 +343,7 @@ def resolve_model_plan(
         "task_type": canonical,
         "primary": primary,
         "fallbacks": fallbacks,
-        "candidate_chain": [primary] + [m for m in fallbacks if m.lower() != primary.lower()],
+        "candidate_chain": candidate_chain,
         "requires_arch_advisor": need_arch,
         "arch_advisor": arch_advisor,
         "arch_advisor_chain": (

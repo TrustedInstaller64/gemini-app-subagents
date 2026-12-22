@@ -6,7 +6,7 @@ import Foundation
 
 // MARK: - Constants & JSON Output
 
-let kHelperVersion = "1.2.0"
+let kHelperVersion = "1.2.2"
 let kGeminiBundleID = "com.google.GeminiMacOS"
 
 struct HelperOutput: Codable {
@@ -50,6 +50,9 @@ struct HelperOutput: Codable {
     var body_text: String?
     var backup_skipped: Bool?
     var maybe_sent: Bool?
+    var session_mode: String?
+    var chat_deleted: Bool?
+    var bound_folder: String?
 }
 
 func sha256Hex(_ text: String) -> String {
@@ -331,31 +334,54 @@ func pressWindowNewChatButton(_ axApp: AXUIElement, _ win: AXUIElement) {
     }
 }
 
+func isTemporaryChatComposer(_ w: AXUIElement) -> Bool {
+    if let ta = findComposerTextArea(w) {
+        let d = axString(ta, kAXDescriptionAttribute).lowercased()
+        if d.contains("临时对话") || d.contains("temporary") {
+            return true
+        }
+    }
+    return false
+}
+
+func findTempChatToggleButton(_ w: AXUIElement) -> AXUIElement? {
+    return axFind(w, maxDepth: 15) { el in
+        if axString(el, "AXIdentifier") == "tempChat_button" { return true }
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        let d = axString(el, kAXDescriptionAttribute).lowercased()
+        let t = axString(el, kAXTitleAttribute).lowercased()
+        return d.contains("临时对话") || t.contains("临时对话") || d.contains("temporary chat") || t.contains("temporary chat")
+    }
+}
+
+/// 在主窗口后台开启全新空白普通对话（确保退出任何残留临时对话开关，回到普通对话模式）。
+@discardableResult
+func activateFreshStandardChat(_ axApp: AXUIElement, _ win: AXUIElement) -> Bool {
+    pressWindowNewChatButton(axApp, win)
+    if let askBtn = axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-ask" }) {
+        _ = axPress(askBtn)
+        usleep(250_000)
+    } else {
+        setAppMainWindowQuietly(win)
+        if let swChat = findMenuItem(axApp, titles: ["切换到对话", "Switch to Chat"]) {
+            _ = axPress(swChat)
+            usleep(250_000)
+        }
+    }
+    if isTemporaryChatComposer(win) {
+        if let tempBtn = findTempChatToggleButton(win) {
+            _ = axPress(tempBtn)
+            _ = waitUntil(timeoutSec: 2.0, intervalMs: 80) { !isTemporaryChatComposer(win) }
+        }
+    }
+    return !isTemporaryChatComposer(win)
+}
+
 /// 在主窗口后台精准开启全新空白临时对话（先回到空白新对话对话态，再直点窗口内 tempChat_button）。
 @discardableResult
 func activateFreshTemporaryChat(_ axApp: AXUIElement, _ win: AXUIElement) -> Bool {
-    func isTempComposer(_ w: AXUIElement) -> Bool {
-        if let ta = findComposerTextArea(w) {
-            let d = axString(ta, kAXDescriptionAttribute).lowercased()
-            if d.contains("临时对话") || d.contains("temporary") {
-                return true
-            }
-        }
-        return false
-    }
-
-    func findTempChatButton(_ w: AXUIElement) -> AXUIElement? {
-        return axFind(w, maxDepth: 15) { el in
-            if axString(el, "AXIdentifier") == "tempChat_button" { return true }
-            guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
-            let d = axString(el, kAXDescriptionAttribute).lowercased()
-            let t = axString(el, kAXTitleAttribute).lowercased()
-            return d.contains("临时对话") || t.contains("临时对话") || d.contains("temporary chat") || t.contains("temporary chat")
-        }
-    }
-
     // 若当前不在空白临时对话（例如停留在历史对话、任务槽位或非空临时对话），先回到新对话并切回对话模式
-    if !isTempComposer(win) || countCopyButtons(win) > 0 {
+    if !isTemporaryChatComposer(win) || countCopyButtons(win) > 0 {
         pressWindowNewChatButton(axApp, win)
         if let askBtn = axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-ask" }) {
             _ = axPress(askBtn)
@@ -363,23 +389,311 @@ func activateFreshTemporaryChat(_ axApp: AXUIElement, _ win: AXUIElement) -> Boo
         }
     }
 
-    if !isTempComposer(win) {
-        _ = waitUntil(timeoutSec: 1.5, intervalMs: 80) { findTempChatButton(win) != nil }
-        if let tempBtn = findTempChatButton(win) {
+    if !isTemporaryChatComposer(win) {
+        _ = waitUntil(timeoutSec: 1.5, intervalMs: 80) { findTempChatToggleButton(win) != nil }
+        if let tempBtn = findTempChatToggleButton(win) {
             _ = axPress(tempBtn)
-            if waitUntil(timeoutSec: 2.5, intervalMs: 80, cond: { isTempComposer(win) }) {
+            if waitUntil(timeoutSec: 2.5, intervalMs: 80, cond: { isTemporaryChatComposer(win) }) {
                 return true
             }
         }
         setAppMainWindowQuietly(win)
         if let tempItem = findMenuItem(axApp, titles: ["发起新的临时对话", "New Temporary Chat"]) {
             _ = axPress(tempItem)
-            if waitUntil(timeoutSec: 2.5, intervalMs: 80, cond: { isTempComposer(win) }) {
+            if waitUntil(timeoutSec: 2.5, intervalMs: 80, cond: { isTemporaryChatComposer(win) }) {
                 return true
             }
         }
     }
-    return isTempComposer(win)
+    return isTemporaryChatComposer(win)
+}
+
+/// 任务模式 UI 指纹强校验：满足其一且非临时对话。
+func isTaskModeComposer(_ axApp: AXUIElement, _ win: AXUIElement) -> Bool {
+    if isTemporaryChatComposer(win) {
+        return false
+    }
+    if let assignBtn = axFind(win, maxDepth: 16, pred: { el in
+        axString(el, kAXRoleAttribute) == "AXButton" && axString(el, "AXIdentifier") == "chat-input-mode-assign"
+    }) {
+        if axBool(assignBtn, kAXSelectedAttribute) == true {
+            return true
+        }
+        let helpLow = axString(assignBtn, kAXHelpAttribute).lowercased()
+        if helpLow.contains("切换到对话") || helpLow.contains("switch to chat") {
+            return true
+        }
+    }
+    if let ta = findComposerTextArea(win) {
+        let desc = axString(ta, kAXDescriptionAttribute)
+        if desc.contains("分配任务") || desc.lowercased().contains("assign") {
+            return true
+        }
+    }
+    let hasSwitchToChat = findMenuItem(axApp, titles: ["切换到对话", "Switch to Chat"]) != nil
+    let switchToTaskItem = findMenuItem(axApp, titles: ["切换到任务", "Switch to Task"])
+    let hasEnabledSwitchToTask = switchToTaskItem.map { axBool($0, kAXEnabledAttribute) != false } ?? false
+    if hasSwitchToChat && !hasEnabledSwitchToTask {
+        return true
+    }
+    return false
+}
+
+/// 强制切换到任务模式并校验任务模式 UI 指纹生效。
+@discardableResult
+func ensureTaskModeActive(_ axApp: AXUIElement, _ win: AXUIElement) -> Bool {
+    if isTaskModeComposer(axApp, win) {
+        return true
+    }
+    if let taskBtn = axFind(win, maxDepth: 16, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
+        _ = axPress(taskBtn)
+        if waitUntil(timeoutSec: 2.0, intervalMs: 80, cond: { isTaskModeComposer(axApp, win) }) {
+            return true
+        }
+    }
+    setAppMainWindowQuietly(win)
+    if let swTask = findMenuItem(axApp, titles: ["切换到任务", "Switch to Task"]) {
+        _ = axPress(swTask)
+    }
+    return waitUntil(timeoutSec: 3.0, intervalMs: 80) {
+        isTaskModeComposer(axApp, win)
+    }
+}
+
+func canonicalizePath(_ rawPath: String) -> String {
+    let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return "" }
+    let expanded = (trimmed as NSString).expandingTildeInPath
+    var resolved = (expanded as NSString).resolvingSymlinksInPath
+    while resolved.count > 1 && resolved.hasSuffix("/") {
+        resolved.removeLast()
+    }
+    return resolved
+}
+
+func findTaskFolderButton(_ win: AXUIElement) -> AXUIElement? {
+    let contentRoot = findContentContainer(win)
+    // 1. 优先匹配未绑定态的“文件夹”按钮
+    if let exact = axFind(contentRoot, maxDepth: 18, pred: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let h = axString(el, kAXHelpAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return d == "文件夹" || h == "文件夹" || t == "文件夹" ||
+            d == "folder" || h == "folder" || t == "folder" ||
+            d == "folders" || h == "folders" || t == "folders"
+    }) {
+        return exact
+    }
+
+    // 2. 历史已绑定目录槽位：在输入栏工具条容器（附加/Attach 与 共享屏幕/tab_stop_model_selector 之间）定位文件夹按钮
+    var searchRoot: AXUIElement = contentRoot
+    if let ta = findComposerTextArea(win) {
+        var cur: AXUIElement? = ta
+        for _ in 0..<6 {
+            guard let p = cur.flatMap({ axParent($0) }) else { break }
+            searchRoot = p
+            let hasModelSel = axFind(p, maxDepth: 8, pred: { axString($0, "AXIdentifier") == "tab_stop_model_selector" }) != nil
+            if hasModelSel { break }
+            cur = p
+        }
+    }
+
+    var btns: [AXUIElement] = []
+    axFindAll(searchRoot, maxDepth: 12, pred: { el in
+        axString(el, kAXRoleAttribute) == "AXButton"
+    }, out: &btns)
+
+    let excludedIds: Set<String> = [
+        "tab_stop_model_selector",
+        "mic_button",
+        "stc_button",
+        "send_button",
+        "stop_button",
+        "tempChat_button",
+    ]
+    let excludedKeywords = [
+        "附加", "attach", "共享屏幕", "share screen", "选择模型", "choose model", "select model",
+        "麦克风", "语音", "mic", "发送", "send", "停止", "stop", "侧边栏", "sidebar",
+        "发起新对话", "new chat", "临时对话", "temporary", "复制", "copy", "切换", "switch",
+    ]
+
+    var attachIdx: Int? = nil
+    var rightAnchorIdx: Int? = nil
+    for (idx, b) in btns.enumerated() {
+        let id = axString(b, "AXIdentifier")
+        let combined = "\(axString(b, kAXDescriptionAttribute)) \(axString(b, kAXHelpAttribute)) \(axString(b, kAXTitleAttribute))".lowercased()
+        if attachIdx == nil && (combined.contains("附加") || combined.contains("attach")) {
+            attachIdx = idx
+        }
+        if rightAnchorIdx == nil && (id == "tab_stop_model_selector" || combined.contains("共享屏幕") || combined.contains("share screen")) {
+            rightAnchorIdx = idx
+        }
+    }
+
+    func isCandidateFolderBtn(_ b: AXUIElement) -> Bool {
+        let id = axString(b, "AXIdentifier")
+        if excludedIds.contains(id) || id.hasPrefix("chat-input-mode-") || id.hasPrefix("zero_state_") || id.hasPrefix("sidebar.") {
+            return false
+        }
+        let d = axString(b, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        let h = axString(b, kAXHelpAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = axString(b, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined = "\(d) \(h) \(t)".lowercased()
+        if combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        for kw in excludedKeywords {
+            if combined.contains(kw) {
+                return false
+            }
+        }
+        return true
+    }
+
+    if let lo = attachIdx, let hi = rightAnchorIdx, lo + 1 < hi {
+        for idx in (lo + 1)..<hi {
+            if isCandidateFolderBtn(btns[idx]) {
+                return btns[idx]
+            }
+        }
+    }
+    return btns.first(where: isCandidateFolderBtn)
+}
+
+func extractFolderMenuItemPath(_ item: AXUIElement) -> String {
+    let directVal = axString(item, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+    if directVal == "~" || directVal.hasPrefix("~/") || directVal.hasPrefix("/") {
+        return directVal
+    }
+    var statics: [AXUIElement] = []
+    axFindAll(item, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXStaticText" }, out: &statics)
+    for st in statics {
+        let v = axString(st, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        if v == "~" || v.hasPrefix("~/") || v.hasPrefix("/") {
+            return v
+        }
+    }
+    for attr in [kAXTitleAttribute, kAXDescriptionAttribute] {
+        let v = axString(item, attr).trimmingCharacters(in: .whitespacesAndNewlines)
+        if v == "~" || v.hasPrefix("~/") || v.hasPrefix("/") {
+            return v
+        }
+    }
+    return ""
+}
+
+func findTaskFolderMenu(_ axApp: AXUIElement, _ win: AXUIElement) -> AXUIElement? {
+    func isFolderMenu(_ el: AXUIElement) -> Bool {
+        guard axString(el, kAXRoleAttribute) == "AXMenu" else { return false }
+        if axFind(el, maxDepth: 6, pred: { axString($0, "AXIdentifier") == "performAction" }) != nil {
+            return true
+        }
+        if axFind(el, maxDepth: 6, pred: { node in
+            let d = axString(node, kAXDescriptionAttribute).lowercased()
+            return d.contains("搜索文件夹") || d.contains("search folders")
+        }) != nil {
+            return true
+        }
+        var items: [AXUIElement] = []
+        axFindAll(el, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &items)
+        return items.contains { !extractFolderMenuItemPath($0).isEmpty }
+    }
+
+    if let m = axFind(win, maxDepth: 14, pred: isFolderMenu) {
+        return m
+    }
+    for child in axChildren(axApp) {
+        if axString(child, kAXRoleAttribute) == "AXMenuBar" { continue }
+        if let m = axFind(child, maxDepth: 10, pred: isFolderMenu) {
+            return m
+        }
+    }
+    return nil
+}
+
+/// 在任务模式输入栏的关联文件夹弹窗中真实点选精确目录或最深已关联祖先目录；绝不点击“添加新文件夹…”。
+func bindTaskFolderInComposer(
+    _ axApp: AXUIElement,
+    _ win: AXUIElement,
+    mountDir: String
+) -> (ok: Bool, boundPath: String?, error: String?) {
+    let targetReal = canonicalizePath(mountDir)
+    guard !targetReal.isEmpty else {
+        return (false, nil, "目标挂载目录为空")
+    }
+    guard let folderBtn = findTaskFolderButton(win) else {
+        return (false, nil, "未在任务模式输入栏找到文件夹选择按钮")
+    }
+
+    var menu: AXUIElement? = findTaskFolderMenu(axApp, win)
+    if menu == nil {
+        _ = axPress(folderBtn)
+        _ = waitUntil(timeoutSec: 2.5, intervalMs: 60) {
+            if let m = findTaskFolderMenu(axApp, win) {
+                menu = m
+                return true
+            }
+            return false
+        }
+    }
+    if menu == nil {
+        setAppMainWindowQuietly(win)
+        _ = axPress(folderBtn)
+        _ = waitUntil(timeoutSec: 2.0, intervalMs: 60) {
+            if let m = findTaskFolderMenu(axApp, win) {
+                menu = m
+                return true
+            }
+            return false
+        }
+    }
+    guard let activeMenu = menu else {
+        return (false, nil, "点击任务模式文件夹按钮后未弹出关联文件夹菜单")
+    }
+
+    var items: [AXUIElement] = []
+    axFindAll(activeMenu, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &items)
+
+    var candidates: [(el: AXUIElement, realPath: String)] = []
+    for item in items {
+        let id = axString(item, "AXIdentifier")
+        if id == "performAction" { continue }
+        let titleLow = axString(item, kAXTitleAttribute).lowercased()
+        let descLow = axString(item, kAXDescriptionAttribute).lowercased()
+        if titleLow.contains("添加新文件夹") || titleLow.contains("add new folder") || titleLow.contains("add folder") ||
+            descLow.contains("添加新文件夹") || descLow.contains("add new folder") {
+            continue
+        }
+        let rawPath = extractFolderMenuItemPath(item)
+        if rawPath.isEmpty { continue }
+        let itemReal = canonicalizePath(rawPath)
+        if itemReal.isEmpty || itemReal == "/" { continue }
+        if itemReal == targetReal || targetReal.hasPrefix(itemReal + "/") {
+            candidates.append((item, itemReal))
+        }
+    }
+
+    candidates.sort { $0.realPath.count > $1.realPath.count }
+    guard let best = candidates.first else {
+        _ = axCancel(activeMenu)
+        _ = waitUntil(timeoutSec: 1.0, intervalMs: 50) { findTaskFolderMenu(axApp, win) == nil }
+        return (
+            false,
+            nil,
+            "目标目录 \(targetReal) 未在 Gemini.app 任务模式中关联，请先在 Gemini.app 设置 → 任务 → 关联的文件夹中添加该目录或其父目录"
+        )
+    }
+
+    _ = axPress(best.el)
+    let closed = waitUntil(timeoutSec: 2.0, intervalMs: 60) {
+        findTaskFolderMenu(axApp, win) == nil
+    }
+    if !closed, let remainingMenu = findTaskFolderMenu(axApp, win) {
+        _ = axCancel(remainingMenu)
+        usleep(120_000)
+    }
+    return (true, best.realPath, nil)
 }
 
 // MARK: - Composer, Sidebar, Mode & Model Selectors
@@ -539,8 +853,28 @@ func selectModelFromCandidates(
     if candidates.isEmpty {
         return (true, startModel, false, startModel, startModel.isEmpty ? [] : [startModel])
     }
-    // 仅当当前模型命中首选目标（candidates.first）时直接短路；严禁提前命中 fallback 破坏五档路由
-    if let primary = candidates.first, modelMatchesTarget(startModel, target: primary, isTaskMode: isTaskMode) {
+
+    let effectiveCandidates: [String]
+    if isTaskMode {
+        var seenFamilies = Set<String>()
+        var deduped: [String] = []
+        for raw in candidates {
+            let fam = parseModelSpec(raw).family
+            if fam.isEmpty || fam == "auto" { continue }
+            if seenFamilies.insert(fam).inserted {
+                deduped.append(fam)
+            }
+        }
+        if deduped.isEmpty {
+            return (false, startModel, false, startModel, startModel.isEmpty ? [] : [startModel])
+        }
+        effectiveCandidates = deduped
+    } else {
+        effectiveCandidates = candidates
+    }
+
+    // 仅当当前模型命中首选目标（effectiveCandidates.first）时直接短路；严禁提前命中 fallback 破坏五档路由
+    if let primary = effectiveCandidates.first, modelMatchesTarget(startModel, target: primary, isTaskMode: isTaskMode) {
         return (true, startModel, false, startModel, [startModel])
     }
     guard let nextItem = findMenuItem(axApp, titles: ["下一个模型", "Next Model"]) else {
@@ -552,7 +886,7 @@ func selectModelFromCandidates(
     var cur = startModel
     var failedSpecs: [ModelSpec] = []
 
-    for cand in candidates {
+    for cand in effectiveCandidates {
         let candSpec = parseModelSpec(cand)
         if failedSpecs.contains(candSpec) {
             continue
@@ -633,6 +967,8 @@ func findContentContainer(_ win: AXUIElement) -> AXUIElement {
 func isUiChromeNoise(_ raw: String, winTitle: String = "") -> Bool {
     let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if t.isEmpty { return true }
+    let strippedObj = t.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if strippedObj.isEmpty { return true }
     let low = t.lowercased()
     let fixedNoise: Set<String> = [
         "发起新对话",
@@ -1213,6 +1549,127 @@ func listSidebarConvIds(_ win: AXUIElement) -> [String] {
     return btns.map { axString($0, "AXIdentifier") }
 }
 
+/// 精确删除侧边栏中指定 convId 的单条普通对话记录（通过 AXShowMenu 上下文菜单 + 删除确认框，不触碰其他会话）。
+func deleteSidebarConversation(_ axApp: AXUIElement, _ win: AXUIElement, convId: String) -> Bool {
+    guard convId.hasPrefix("sidebar.conversation."), !convId.isEmpty else { return false }
+    _ = ensureSidebarOpen(win)
+    guard let target = findSidebarConv(win, convId: convId) else { return true }
+
+    let prevFront = NSWorkspace.shared.frontmostApplication
+    defer {
+        if let prev = prevFront,
+           prev.bundleIdentifier != kGeminiBundleID,
+           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == kGeminiBundleID {
+            let prevAx = AXUIElementCreateApplication(prev.processIdentifier)
+            _ = AXUIElementSetAttributeValue(prevAx, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            _ = prev.activate(options: [])
+        }
+    }
+
+    func findContextDeleteMenuItem() -> AXUIElement? {
+        func searchIn(_ root: AXUIElement, depth: Int) -> AXUIElement? {
+            return axFind(root, maxDepth: depth) { el in
+                guard axString(el, kAXRoleAttribute) == "AXMenuItem" else { return false }
+                let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                return t == "删除" || t.lowercased() == "delete"
+            }
+        }
+        if let p = axParent(target.el), let item = searchIn(p, depth: 6) { return item }
+        if let item = searchIn(target.el, depth: 6) { return item }
+        if let item = searchIn(win, depth: 12) { return item }
+        for child in axChildren(axApp) {
+            if axString(child, kAXRoleAttribute) == "AXMenuBar" { continue }
+            if let item = searchIn(child, depth: 10) { return item }
+        }
+        return nil
+    }
+
+    func findDeleteConfirmButton() -> AXUIElement? {
+        var sheets: [AXUIElement] = []
+        axFindAll(win, maxDepth: 6, pred: { el in
+            let r = axString(el, kAXRoleAttribute)
+            let s = axString(el, kAXSubroleAttribute)
+            return r == "AXSheet" || s == "AXDialog" || s == "AXSystemDialog"
+        }, out: &sheets)
+        for c in sheets {
+            if let btn = axFind(c, maxDepth: 10, pred: { el in
+                guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+                let id = axString(el, "AXIdentifier")
+                let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                if t == "取消" || d == "取消" || t.lowercased() == "cancel" || d.lowercased() == "cancel" {
+                    return false
+                }
+                return id == "action-button-1" || t == "删除" || d == "删除" || t.lowercased() == "delete" || d.lowercased() == "delete"
+            }) {
+                return btn
+            }
+        }
+        return nil
+    }
+
+    setAppMainWindowQuietly(win)
+
+    func triggerMenuAsyncAndClickDelete() -> Bool {
+        var deleteItem: AXUIElement? = findContextDeleteMenuItem()
+        if deleteItem == nil {
+            guard let curTarget = findSidebarConv(win, convId: convId) else { return false }
+            let targetEl = curTarget.el
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = AXUIElementPerformAction(targetEl, "AXShowMenu" as CFString)
+            }
+            _ = waitUntil(timeoutSec: 2.5, intervalMs: 60) {
+                if let item = findContextDeleteMenuItem() {
+                    deleteItem = item
+                    return true
+                }
+                return false
+            }
+        }
+        guard let delMenu = deleteItem else { return false }
+        usleep(150_000)
+        return axPress(delMenu) == .success
+    }
+
+    guard triggerMenuAsyncAndClickDelete() else { return false }
+
+    var confirmBtn: AXUIElement? = nil
+    _ = waitUntil(timeoutSec: 2.5, intervalMs: 80) {
+        if let btn = findDeleteConfirmButton() {
+            confirmBtn = btn
+            return true
+        }
+        return false
+    }
+
+    if confirmBtn == nil {
+        _ = triggerMenuAsyncAndClickDelete()
+        _ = waitUntil(timeoutSec: 2.5, intervalMs: 80) {
+            if let btn = findDeleteConfirmButton() {
+                confirmBtn = btn
+                return true
+            }
+            return false
+        }
+    }
+
+    if let btn = confirmBtn {
+        usleep(150_000)
+        _ = axPress(btn)
+        let goneFast = waitUntil(timeoutSec: 2.0, intervalMs: 100) {
+            findSidebarConv(win, convId: convId) == nil
+        }
+        if goneFast { return true }
+        if let retryBtn = findDeleteConfirmButton() {
+            _ = axPress(retryBtn)
+        }
+    }
+
+    return waitUntil(timeoutSec: 4.0, intervalMs: 120) {
+        findSidebarConv(win, convId: convId) == nil
+    }
+}
+
 func sidebarFlags(_ desc: String) -> (inProgress: Bool, needsAttention: Bool) {
     let low = desc.lowercased()
     let needs = desc.contains("需要注意") || low.contains("needs attention") || desc.contains("需要回应") || low.contains("needs input")
@@ -1241,7 +1698,7 @@ if cmd == "--version" || cmd == "-v" {
 }
 
 if cmd == "--help" || cmd == "-h" {
-    emitAndExit(HelperOutput(ok: true, code: 0, version: kHelperVersion, message: "用法: gemini-ax-subagent <check|ensure-worker-window|run-temp-chat|run-deep-research|run-canvas|prepare-task-pool|dispatch-task-slot|poll-task-slot|test-model-match|--version|--help>"))
+    emitAndExit(HelperOutput(ok: true, code: 0, version: kHelperVersion, message: "用法: gemini-ax-subagent <check|ensure-worker-window|run-temp-chat [--standard-chat] [--delete-chat]|run-deep-research|run-canvas|prepare-task-pool|dispatch-task-slot|poll-task-slot|test-model-match|--version|--help>"))
 }
 
 // 零 GUI 依赖纯算法自测入口（供本地与 GitHub Actions macOS CI 校验精确模型匹配算法）
@@ -1277,7 +1734,10 @@ if cmd == "check" {
         caps["new_window"] = findMenuItem(axApp, titles: ["新窗口", "新建窗口", "New Window"]) != nil
         caps["new_temp_chat"] = findMenuItem(axApp, titles: ["发起新的临时对话", "New Temporary Chat"]) != nil
         caps["next_model"] = findMenuItem(axApp, titles: ["下一个模型", "Next Model"]) != nil
-        caps["switch_to_task"] = findMenuItem(axApp, titles: ["切换到任务", "Switch to Task"]) != nil
+        caps["switch_to_task"] =
+            (findMenuItem(axApp, titles: ["切换到任务", "Switch to Task"]) != nil) ||
+            (findMenuItem(axApp, titles: ["切换到对话", "Switch to Chat"]) != nil) ||
+            (wins.first.flatMap { axFind($0, maxDepth: 16, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) } != nil)
         caps["switch_to_chat"] = findMenuItem(axApp, titles: ["切换到对话", "Switch to Chat"]) != nil
     }
     emitAndExit(HelperOutput(
@@ -1347,7 +1807,11 @@ if cmd == "run-temp-chat" {
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
     let closeWin = hasFlag("--close-window")
+    let useStandardChat = hasFlag("--standard-chat") || (argValue("--session-mode")?.lowercased() == "standard")
+    let deleteChatAfter = hasFlag("--delete-chat")
+    let activeSessionMode = useStandardChat ? "standard" : "temporary"
 
+    let initialFrontApp = NSWorkspace.shared.frontmostApplication
     // 单主窗口全程持有 ax_ui.lock 串行排队，彻底杜绝多路并发冲撞与新建小窗口抢占桌面
     var uiLockFd = acquireUiDispatchLock()
     let winRes = ensurePrimaryMainWindow(axApp)
@@ -1358,7 +1822,20 @@ if cmd == "run-temp-chat" {
 
     var startModelToRestore = ""
     var modelRestored = false
-    func cleanupAndEmit(_ out: HelperOutput) -> Never {
+    var beforeConvIds: Set<String> = []
+    var createdConvId: String? = nil
+
+    func captureCreatedConvIdIfNeeded() {
+        guard useStandardChat && deleteChatAfter && createdConvId == nil else { return }
+        let nowIds = listSidebarConvIds(win)
+        if let diff = nowIds.first(where: { !beforeConvIds.contains($0) }) {
+            createdConvId = diff
+        }
+    }
+
+    func cleanupAndEmit(_ outIn: HelperOutput) -> Never {
+        var out = outIn
+        out.session_mode = activeSessionMode
         var tempRestoreLockFd: Int32 = -1
         if uiLockFd < 0 {
             tempRestoreLockFd = acquireUiDispatchLock()
@@ -1367,9 +1844,28 @@ if cmd == "run-temp-chat" {
             restoreModelIfChanged(axApp, win, originalModel: startModelToRestore)
             modelRestored = true
         }
-        if closeWin && out.ok && countCopyButtons(win) > 0 {
-            // 常规收尾清空刚跑完的临时对话画面，让主窗口回到干净新对话页且绝不关闭主窗口
+        if useStandardChat && deleteChatAfter {
+            captureCreatedConvIdIfNeeded()
+        }
+        if closeWin && out.ok && (countCopyButtons(win) > 0 || (useStandardChat && deleteChatAfter)) {
+            // 常规收尾清空刚跑完的对话画面，让主窗口回到干净新对话页且绝不关闭主窗口
             pressWindowNewChatButton(axApp, win)
+        }
+        if useStandardChat && deleteChatAfter {
+            if let cid = createdConvId {
+                out.conv_id = cid
+                out.chat_deleted = deleteSidebarConversation(axApp, win, convId: cid)
+            } else {
+                out.chat_deleted = false
+            }
+        }
+        if let prev = initialFrontApp,
+           prev.bundleIdentifier != kGeminiBundleID,
+           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == kGeminiBundleID {
+            let prevAx = AXUIElementCreateApplication(prev.processIdentifier)
+            _ = AXUIElementSetAttributeValue(prevAx, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            _ = prev.activate(options: [])
+            usleep(80_000)
         }
         if tempRestoreLockFd >= 0 {
             releaseUiDispatchLock(tempRestoreLockFd)
@@ -1381,7 +1877,15 @@ if cmd == "run-temp-chat" {
         emitAndExit(out)
     }
 
-    _ = activateFreshTemporaryChat(axApp, win)
+    if useStandardChat {
+        if deleteChatAfter {
+            _ = ensureSidebarOpen(win)
+            beforeConvIds = Set(listSidebarConvIds(win))
+        }
+        _ = activateFreshStandardChat(axApp, win)
+    } else {
+        _ = activateFreshTemporaryChat(axApp, win)
+    }
 
     let modelSel = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: false)
     startModelToRestore = modelSel.startModel
@@ -1409,12 +1913,12 @@ if cmd == "run-temp-chat" {
     let beforeSet = Set(beforeTexts)
     func filterAssistantDelta(_ texts: [String]) -> [String] {
         let curWinTitle = axString(win, kAXTitleAttribute)
-        return texts.filter { raw in
-            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if t.isEmpty || beforeSet.contains(raw) || beforeSet.contains(t) { return false }
-            if isUiChromeNoise(t, winTitle: curWinTitle) { return false }
-            if t == promptTrimmed { return false }
-            return true
+        return texts.compactMap { raw -> String? in
+            let t = raw.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty || beforeSet.contains(raw) || beforeSet.contains(t) { return nil }
+            if isUiChromeNoise(t, winTitle: curWinTitle) { return nil }
+            if t == promptTrimmed { return nil }
+            return t
         }
     }
 
@@ -1429,6 +1933,7 @@ if cmd == "run-temp-chat" {
     var finished = false
 
     while CFAbsoluteTimeGetCurrent() < deadline {
+        captureCreatedConvIdIfNeeded()
         let isRunning = (findStopButton(win) != nil)
         if isRunning { sawRunning = true }
 
@@ -2081,6 +2586,7 @@ if cmd == "dispatch-task-slot" {
         .split(separator: ",")
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
+    let mountDir = (argValue("--mount-dir") ?? argValue("--dir") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
     let uiLockFd = acquireUiDispatchLock()
     func unlockAndEmit(_ out: HelperOutput) -> Never {
@@ -2148,9 +2654,46 @@ if cmd == "dispatch-task-slot" {
         unlockAndEmit(HelperOutput(ok: false, code: 13, error: "任务槽位正文仍有运行中 stop_button", conv_id: convId, in_progress: true))
     }
 
+    guard ensureTaskModeActive(axApp, win) else {
+        unlockAndEmit(HelperOutput(
+            ok: false,
+            code: 13,
+            error: "任务槽位 \(convId) 未处于任务模式且无法切换到任务模式",
+            conv_id: convId
+        ))
+    }
+
+    var boundFolder: String? = nil
+    if !mountDir.isEmpty {
+        let bindRes = bindTaskFolderInComposer(axApp, win, mountDir: mountDir)
+        if !bindRes.ok {
+            unlockAndEmit(HelperOutput(
+                ok: false,
+                code: 13,
+                error: bindRes.error ?? "任务槽位绑定文件夹失败",
+                conv_id: convId
+            ))
+        }
+        boundFolder = bindRes.boundPath
+    }
+
     let baselineLastText = extractLatestAssistantTurnText(win)
 
     let modelSel = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: true)
+    if !modelCandidates.isEmpty && !modelSel.ok {
+        restoreModelIfChanged(axApp, win, originalModel: modelSel.startModel)
+        unlockAndEmit(HelperOutput(
+            ok: false,
+            code: 15,
+            error: "任务模式切模失败：未能匹配目标候选模型 [\(modelCandidates.joined(separator: ", "))]",
+            app_auto_launched: runRes.launched,
+            model_actual: modelSel.actual.isEmpty ? nil : modelSel.actual,
+            available_models: modelSel.seen.isEmpty ? nil : modelSel.seen,
+            conv_id: convId,
+            bound_folder: boundFolder
+        ))
+    }
+
     let sendRes = writeAndSendPrompt(win, prompt: prompt)
     if !sendRes.ok {
         restoreModelIfChanged(axApp, win, originalModel: modelSel.startModel)
@@ -2161,7 +2704,8 @@ if cmd == "dispatch-task-slot" {
             app_auto_launched: runRes.launched,
             model_actual: modelSel.actual,
             conv_id: convId,
-            maybe_sent: sendRes.maybeSent
+            maybe_sent: sendRes.maybeSent,
+            bound_folder: boundFolder
         ))
     }
 
@@ -2174,7 +2718,8 @@ if cmd == "dispatch-task-slot" {
         model_changed: modelSel.changed,
         conv_id: convId,
         last_assistant_text: baselineLastText,
-        backup_skipped: sendRes.backupSkipped
+        backup_skipped: sendRes.backupSkipped,
+        bound_folder: boundFolder
     ))
 }
 
@@ -2297,26 +2842,51 @@ if cmd == "prepare-task-pool" {
     _ = ensureSidebarOpen(win)
     var createdIds: [String] = []
     var lastServerErr: String? = nil
+    var lastBoundFolder: String? = nil
 
     for idx in 1...count {
         let beforeIds = Set(listSidebarConvIds(win))
         pressWindowNewChatButton(axApp, win)
         _ = waitUntil(timeoutSec: 2.5, intervalMs: 100) {
-            axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) != nil
+            axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) != nil ||
+                isTaskModeComposer(axApp, win)
         }
-        if let taskBtn = axFind(win, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
-            _ = axPress(taskBtn)
-            usleep(350_000)
-        } else {
-            setAppMainWindowQuietly(win)
-            if let swTask = findMenuItem(axApp, titles: ["切换到任务", "Switch to Task"]) {
-                _ = axPress(swTask)
-                usleep(350_000)
-            }
+        guard ensureTaskModeActive(axApp, win) else {
+            unlockAndEmit(HelperOutput(
+                ok: false,
+                code: 13,
+                error: "预建第 \(idx)/\(count) 个任务槽位时未能切换到 Gemini.app 任务模式",
+                conv_ids: createdIds.isEmpty ? nil : createdIds,
+                bound_folder: lastBoundFolder
+            ))
         }
 
+        let bindRes = bindTaskFolderInComposer(axApp, win, mountDir: mountDir)
+        if !bindRes.ok {
+            unlockAndEmit(HelperOutput(
+                ok: false,
+                code: 13,
+                error: bindRes.error ?? "预建任务槽位绑定文件夹失败",
+                conv_ids: createdIds.isEmpty ? nil : createdIds,
+                bound_folder: lastBoundFolder
+            ))
+        }
+        lastBoundFolder = bindRes.boundPath
+
         if !modelCandidates.isEmpty {
-            _ = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: true)
+            let modelSel = selectModelFromCandidates(axApp, win, candidates: modelCandidates, isTaskMode: true)
+            if !modelSel.ok {
+                restoreModelIfChanged(axApp, win, originalModel: modelSel.startModel)
+                unlockAndEmit(HelperOutput(
+                    ok: false,
+                    code: 15,
+                    error: "预建任务槽位切模失败：未能匹配目标候选模型 [\(modelCandidates.joined(separator: ", "))]",
+                    model_actual: modelSel.actual.isEmpty ? nil : modelSel.actual,
+                    available_models: modelSel.seen.isEmpty ? nil : modelSel.seen,
+                    conv_ids: createdIds.isEmpty ? nil : createdIds,
+                    bound_folder: lastBoundFolder
+                ))
+            }
         }
 
         let seed = "[gemini-subagents-pool slot=\(idx)/\(count) mount=\(mountDir)] 初始化子代理复用槽位，请仅回复 OK。"
@@ -2377,8 +2947,9 @@ if cmd == "prepare-task-pool" {
     unlockAndEmit(HelperOutput(
         ok: !createdIds.isEmpty,
         code: createdIds.isEmpty ? 13 : 0,
-        message: "已预建 \(createdIds.count)/\(count) 个后台任务复用槽位（请确认已在 Gemini.app 设置 → 任务 → 关联的文件夹添加 \(mountDir)）\(serverNote)",
-        conv_ids: createdIds
+        message: "已预建 \(createdIds.count)/\(count) 个后台任务复用槽位（已绑定关联目录: \(lastBoundFolder ?? mountDir)）\(serverNote)",
+        conv_ids: createdIds,
+        bound_folder: lastBoundFolder
     ))
 }
 

@@ -221,7 +221,8 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
             arch_ag, code_ag = res["agents"][0], res["agents"][1]
 
             self.assertEqual(arch_ag["model_target"], "Carbon High")
-            self.assertEqual(code_ag["model_target"], "Neon High")
+            self.assertEqual(code_ag["model_target"], "Neon")
+            self.assertEqual(code_ag["model_candidates"], ["Neon", "Carbon"])
             self.assertEqual(code_ag["result"], "实现完成并通过测试。")
             self.assertEqual(len(backend.approved_cards), 1)
             self.assertFalse((repo_dir / "feature.py").exists())
@@ -865,6 +866,50 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
             self.assertIn("1076", ag.get("error", ""))
             self.assertNotIn("safety_block", ag)
             self.assertEqual(backend.poll_calls, 1)
+            self.assertTrue(ag.get("slot_evicted"))
+            self.assertEqual(orch.load_task_pool(), {})
+
+    def test_task_mode_evicts_lost_and_dispatch_code_13_slots(self) -> None:
+        class LostSlotBackend(MockAxBackend):
+            def dispatch_task_slot(self, conv_id: str, mount_dir: str, prompt_file: str, model_candidates: List[str]) -> Dict[str, Any]:
+                self.task_calls.append({"conv_id": conv_id, "mount_dir": mount_dir, "model_candidates": list(model_candidates)})
+                if conv_id == "sidebar.conversation.bad-13":
+                    return {"ok": False, "code": 13, "conv_found": False, "error": "侧边栏未找到预建任务槽位"}
+                return {"ok": True, "code": 0, "model_actual": "Neon", "last_assistant_text": ""}
+
+            def poll_task_slot(self, conv_id: str, approve_verified_card: bool = False, expected_card_sha256: str = "") -> Dict[str, Any]:
+                return {"ok": True, "code": 0, "conv_id": conv_id, "conv_found": False, "in_progress": False, "needs_attention": False}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mount_root = Path(tmp) / "workspace"
+            mount_root.mkdir()
+            backend = LostSlotBackend()
+            orch = SubagentOrchestrator(
+                settings=self._make_settings(tmp),
+                backend=backend,
+                sleep_fn=lambda _: None,
+            )
+            orch.register_pool_slots(
+                str(mount_root),
+                ["sidebar.conversation.bad-13", "sidebar.conversation.lost-poll", "sidebar.conversation.healthy"],
+            )
+
+            # 1) dispatch 返回 code=13 自动驱逐 bad-13，且任务模式候选模型不含 High 后缀
+            r1 = orch.spawn_subagent(prompt="检查仓库", task_type="code", mode="task", dir_path=str(mount_root), writable=False, wait_seconds=10)
+            self.assertFalse(r1["ok"])
+            self.assertTrue(r1["agents"][0].get("slot_evicted"))
+            self.assertEqual(backend.task_calls[0]["model_candidates"], ["Neon", "Carbon"])
+            self.assertEqual(backend.task_calls[0]["mount_dir"], str(mount_root.resolve()))
+            remaining1 = orch.load_task_pool().get(str(mount_root.resolve()), [])
+            self.assertNotIn("sidebar.conversation.bad-13", remaining1)
+            self.assertIn("sidebar.conversation.lost-poll", remaining1)
+
+            # 2) poll 返回 conv_found=False 自动驱逐 lost-poll，保留 healthy
+            r2 = orch.spawn_subagent(prompt="检查仓库", task_type="code", mode="task", dir_path=str(mount_root), writable=False, wait_seconds=10)
+            self.assertFalse(r2["ok"])
+            self.assertTrue(r2["agents"][0].get("slot_evicted"))
+            remaining2 = orch.load_task_pool().get(str(mount_root.resolve()), [])
+            self.assertEqual(remaining2, ["sidebar.conversation.healthy"])
 
     def test_parallel_chat_strictly_serialized_on_single_main_window_without_overlap(self) -> None:
         class TimedChatBackend(MockAxBackend):
