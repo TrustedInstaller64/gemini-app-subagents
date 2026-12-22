@@ -982,7 +982,17 @@ class SubagentOrchestrator:
 
             disp = self._run_with_rate_limit_retry(_dispatch_slot)
             if not disp.get("ok"):
-                if disp.get("code") in (13, 18) or disp.get("conv_found") is False:
+                should_evict = (
+                    disp.get("conv_found") is False
+                    or disp.get("code") == 18
+                    or (
+                        disp.get("code") == 13
+                        and not disp.get("in_progress")
+                        and not disp.get("confirmation_title")
+                        and not disp.get("folder_bind_failed")
+                    )
+                )
+                if should_evict:
                     ev_res = self.evict_pool_slot(conv_id, mount_dir=mount_dir)
                     record["slot_evicted"] = bool(ev_res.get("evicted"))
                 if wt_info and wt_info.get("ok"):

@@ -53,6 +53,7 @@ struct HelperOutput: Codable {
     var session_mode: String?
     var chat_deleted: Bool?
     var bound_folder: String?
+    var folder_bind_failed: Bool?
 }
 
 func sha256Hex(_ text: String) -> String {
@@ -2671,7 +2672,8 @@ if cmd == "dispatch-task-slot" {
                 ok: false,
                 code: 13,
                 error: bindRes.error ?? "任务槽位绑定文件夹失败",
-                conv_id: convId
+                conv_id: convId,
+                folder_bind_failed: true
             ))
         }
         boundFolder = bindRes.boundPath
@@ -2868,7 +2870,8 @@ if cmd == "prepare-task-pool" {
                 code: 13,
                 error: bindRes.error ?? "预建任务槽位绑定文件夹失败",
                 conv_ids: createdIds.isEmpty ? nil : createdIds,
-                bound_folder: lastBoundFolder
+                bound_folder: lastBoundFolder,
+                folder_bind_failed: true
             ))
         }
         lastBoundFolder = bindRes.boundPath

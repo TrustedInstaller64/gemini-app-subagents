@@ -911,6 +911,41 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
             remaining2 = orch.load_task_pool().get(str(mount_root.resolve()), [])
             self.assertEqual(remaining2, ["sidebar.conversation.healthy"])
 
+    def test_dispatch_code_13_preserves_healthy_slot_on_busy_card_or_folder_bind_error(self) -> None:
+        class TransientCode13Backend(MockAxBackend):
+            def __init__(self, responses: List[Dict[str, Any]]) -> None:
+                super().__init__()
+                self._responses = list(responses)
+
+            def dispatch_task_slot(self, conv_id: str, mount_dir: str, prompt_file: str, model_candidates: List[str]) -> Dict[str, Any]:
+                return self._responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mount_root = Path(tmp) / "workspace"
+            mount_root.mkdir()
+            backend = TransientCode13Backend(
+                [
+                    {"ok": False, "code": 13, "conv_id": "sidebar.conversation.healthy", "in_progress": True, "error": "任务槽位正处于运行中"},
+                    {"ok": False, "code": 13, "conv_id": "sidebar.conversation.healthy", "confirmation_title": "要运行“run_command”吗？", "needs_attention": True, "error": "存在待确认安全卡片"},
+                    {"ok": False, "code": 13, "conv_id": "sidebar.conversation.healthy", "folder_bind_failed": True, "error": "目标目录未在 Gemini.app 任务模式中关联"},
+                ]
+            )
+            orch = SubagentOrchestrator(
+                settings=self._make_settings(tmp),
+                backend=backend,
+                sleep_fn=lambda _: None,
+            )
+            orch.register_pool_slots(str(mount_root), ["sidebar.conversation.healthy"])
+
+            for _ in range(3):
+                res = orch.spawn_subagent(prompt="检查仓库", task_type="code", mode="task", dir_path=str(mount_root), writable=False, wait_seconds=10)
+                self.assertFalse(res["ok"])
+                self.assertFalse(res["agents"][0].get("slot_evicted", False))
+                self.assertEqual(
+                    orch.load_task_pool().get(str(mount_root.resolve()), []),
+                    ["sidebar.conversation.healthy"],
+                )
+
     def test_parallel_chat_strictly_serialized_on_single_main_window_without_overlap(self) -> None:
         class TimedChatBackend(MockAxBackend):
             def __init__(self) -> None:
