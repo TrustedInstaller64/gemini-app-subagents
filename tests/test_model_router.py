@@ -186,6 +186,14 @@ class TestModelRouter(unittest.TestCase):
             ):
                 self.assertIn(required_symbol, swift_text)
 
+            # CR-01 防回归：isDeepResearchStillRunning 禁止包含非进行时静态词，并在无 stop_button 时短路 Canvas 芯片
+            running_fn_start = swift_text.index("func isDeepResearchStillRunning(")
+            running_fn_end = swift_text.index("func extractDeepResearchPlanText(", running_fn_start)
+            running_fn_body = swift_text[running_fn_start:running_fn_end]
+            self.assertIn("if hasCanvasEntryChip(win) { return false }", running_fn_body)
+            for forbidden_static_token in ('"个网站"', '"预计需要"', '"estimating time"'):
+                self.assertNotIn(forbidden_static_token, running_fn_body)
+
             cp_help = subprocess.run([str(bin_path), "--help"], text=True, capture_output=True, check=True)
             help_data = json.loads(cp_help.stdout)
             self.assertTrue(help_data["ok"])

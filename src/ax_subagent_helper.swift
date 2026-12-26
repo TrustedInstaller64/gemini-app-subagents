@@ -1497,20 +1497,19 @@ func findEditPlanButton(_ win: AXUIElement) -> AXUIElement? {
 
 func isDeepResearchStillRunning(_ win: AXUIElement) -> Bool {
     if findStopButton(win) != nil { return true }
+    // 若无 stop_button 且 Canvas 入口芯片已生成，说明研究已完成并折叠进 Canvas，不再被残留聊天文本误判为运行中
+    if hasCanvasEntryChip(win) { return false }
     let texts = collectNonSidebarContentTexts(win, maxDepth: 28)
     let tail = texts.suffix(10).joined(separator: " ").lowercased()
     let markers = [
         "正在研究",
         "正在研究网站",
-        "个网站",
         "正在加载研究计划",
-        "预计需要",
         "researching",
         "loading research plan",
-        "estimating time",
     ]
     guard markers.contains(where: { tail.contains($0) }) else { return false }
-    // 若无 stop_button 且「开始研究」按钮仍在可点击态，说明末段仅是计划卡片内的静态文案（如“预计需要/个网站”），并非正在执行
+    // 若无 stop_button 且「开始研究」按钮仍在可点击态，说明末段仅是计划卡片内的静态文案，并非正在执行
     return findStartResearchButton(win) == nil
 }
 
