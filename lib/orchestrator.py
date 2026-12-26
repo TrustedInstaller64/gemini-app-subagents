@@ -26,7 +26,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
-from .model_router import infer_execution_mode, load_settings, resolve_model_plan
+from .model_router import (
+    infer_execution_mode,
+    load_settings,
+    normalize_task_mode_candidates,
+    resolve_model_plan,
+)
 from .safety_gate import audit_confirmation_card, compute_card_fingerprint
 from .worktree_manager import (
     apply_worktree_changes,
@@ -369,8 +374,9 @@ class SubprocessAxBackend:
         model_candidates: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         args = ["prepare-task-pool", "--dir", mount_dir, "--count", str(int(count))]
-        if model_candidates:
-            args.extend(["--model", ",".join(model_candidates)])
+        normalized = normalize_task_mode_candidates(model_candidates) if model_candidates else []
+        if normalized:
+            args.extend(["--model", ",".join(normalized)])
         return self._exec(
             args,
             timeout_sec=max(90.0, count * 25.0),
@@ -401,10 +407,20 @@ class SubprocessAxBackend:
         conv_id: str,
         approve_verified_card: bool = False,
         expected_card_sha256: str = "",
+        prefer_always_allow: bool = False,
+        deny_card: bool = False,
     ) -> Dict[str, Any]:
+        if approve_verified_card and deny_card:
+            raise ValueError("approve_verified_card 与 deny_card 不能同时为 True")
         args = ["poll-task-slot", "--conv-id", conv_id]
         if approve_verified_card:
             args.append("--approve-verified-card")
+            if prefer_always_allow:
+                args.append("--prefer-always-allow")
+            if expected_card_sha256:
+                args.extend(["--expected-card-sha256", expected_card_sha256])
+        elif deny_card:
+            args.append("--deny-card")
             if expected_card_sha256:
                 args.extend(["--expected-card-sha256", expected_card_sha256])
         return self._exec(args, timeout_sec=20.0)
@@ -557,6 +573,33 @@ class SubagentOrchestrator:
             pool[key] = merged
             self.save_task_pool(pool)
             return {"ok": True, "mount_dir": key, "slots": merged, "count": len(merged)}
+
+    def evict_pool_slot(self, conv_id: str, mount_dir: str = "") -> Dict[str, Any]:
+        """从 task_pool.json 与 slot_leases.json 中驱逐已损坏或丢失的槽位，防止后续子代理反复踩入。"""
+        cid = (conv_id or "").strip()
+        if not cid:
+            return {"ok": False, "evicted": False, "conv_id": cid}
+        target_key = str(Path(os.path.expanduser(mount_dir)).resolve()) if mount_dir else ""
+        with self._pool_file_lock():
+            pool = self.load_task_pool()
+            evicted = False
+            keys_to_check = [target_key] if (target_key and target_key in pool) else list(pool.keys())
+            for k in keys_to_check:
+                slots = pool.get(k, [])
+                if cid in slots:
+                    remaining = [s for s in slots if s != cid]
+                    if remaining:
+                        pool[k] = remaining
+                    else:
+                        pool.pop(k, None)
+                    evicted = True
+            if evicted:
+                self.save_task_pool(pool)
+            leases = self._load_leases_unlocked()
+            if cid in leases:
+                leases.pop(cid, None)
+                self._save_leases_unlocked(leases)
+            return {"ok": True, "evicted": evicted, "conv_id": cid}
 
     def _find_best_pool_mount(self, target_dir: str) -> Optional[str]:
         pool = self.load_task_pool()
@@ -797,6 +840,7 @@ class SubagentOrchestrator:
             explicit_model=str(spec.get("model") or ""),
             with_arch_guide=False,
             settings=self.settings,
+            execution_mode="chat",
         )
         exec_mode = infer_execution_mode(
             mode=spec.get("mode"),
@@ -805,6 +849,16 @@ class SubagentOrchestrator:
             writable=writable,
             prompt=raw_prompt,
         )
+        if exec_mode == "task":
+            model_plan = resolve_model_plan(
+                task_type=spec.get("task_type"),
+                prompt=raw_prompt,
+                role=role,
+                explicit_model=str(spec.get("model") or ""),
+                with_arch_guide=False,
+                settings=self.settings,
+                execution_mode="task",
+            )
 
         record: Dict[str, Any] = {
             "agent_id": agent_id,
@@ -931,19 +985,34 @@ class SubagentOrchestrator:
                 with self._ui_dispatch_lock():
                     return self.backend.dispatch_task_slot(
                         conv_id=conv_id,
-                        mount_dir=mount_dir,
+                        mount_dir=effective_dir,
                         prompt_file=str(pfile),
                         model_candidates=model_plan["candidate_chain"],
                     )
 
             disp = self._run_with_rate_limit_retry(_dispatch_slot)
             if not disp.get("ok"):
+                should_evict = (
+                    disp.get("conv_found") is False
+                    or disp.get("code") == 18
+                    or (
+                        disp.get("code") == 13
+                        and not disp.get("in_progress")
+                        and not disp.get("confirmation_title")
+                        and not disp.get("folder_bind_failed")
+                    )
+                )
+                if should_evict:
+                    ev_res = self.evict_pool_slot(conv_id, mount_dir=mount_dir)
+                    record["slot_evicted"] = bool(ev_res.get("evicted"))
                 if wt_info and wt_info.get("ok"):
                     record["worktree_cleanup"] = cleanup_worktree(
                         wt_info["repo_root"],
                         wt_info["worktree_path"],
                         branch_name=wt_info.get("branch"),
                     )
+                if disp.get("code") is not None:
+                    record["code"] = disp.get("code")
                 record["status"] = "quota_exhausted" if disp.get("quota_exhausted") else "failed"
                 record["error"] = str(disp.get("error") or "任务槽位派发失败")
                 record["finished_at"] = _now_iso()
@@ -980,12 +1049,17 @@ class SubagentOrchestrator:
                 if not poll_res.get("ok"):
                     consecutive_poll_errors += 1
                     err_code = poll_res.get("code")
-                    if err_code in (10, 11, 12, 15, 18) or consecutive_poll_errors >= 3:
+                    if err_code in (10, 11, 12, 13, 15, 18) or consecutive_poll_errors >= 3:
                         record["status"] = "failed"
+                        if err_code in (13, 18):
+                            ev_res = self.evict_pool_slot(conv_id, mount_dir=mount_dir)
+                            record["slot_evicted"] = bool(ev_res.get("evicted"))
                         if err_code == 18:
                             record["code"] = 18
                             record["error"] = str(poll_res.get("error") or "Gemini.app 服务端回合错误 (code=18)")
                         else:
+                            if err_code is not None:
+                                record["code"] = err_code
                             record["error"] = f"任务槽位轮询失败: {poll_res.get('error') or f'code={err_code}'}"
                         break
                     self.sleep_fn(poll_interval)
@@ -993,6 +1067,8 @@ class SubagentOrchestrator:
 
                 consecutive_poll_errors = 0
                 if poll_res.get("conv_found") is False:
+                    ev_res = self.evict_pool_slot(conv_id, mount_dir=mount_dir)
+                    record["slot_evicted"] = bool(ev_res.get("evicted"))
                     record["status"] = "failed"
                     record["error"] = f"任务槽位 {conv_id} 在侧边栏中已丢失，提前终止轮询"
                     break

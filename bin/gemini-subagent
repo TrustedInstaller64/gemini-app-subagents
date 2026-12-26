@@ -24,7 +24,7 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from lib import __version__  # noqa: E402
-from lib.model_router import resolve_model_plan  # noqa: E402
+from lib.model_router import normalize_task_mode_candidates, resolve_model_plan  # noqa: E402
 from lib.orchestrator import SubagentOrchestrator, check_recursion_guard  # noqa: E402
 
 
@@ -290,7 +290,8 @@ def main() -> int:
         return _emit({"ok": bool(ax.get("ok")), "ax_check": ax, "task_pool": pool, "state_dir": str(orch.state_dir)})
 
     if args.cmd == "prepare-pool":
-        models = [m.strip() for m in args.model.split(",") if m.strip()] if args.model else None
+        raw_models = [m.strip() for m in args.model.split(",") if m.strip()] if args.model else []
+        models = normalize_task_mode_candidates(raw_models) if raw_models else None
         res = orch.backend.prepare_task_pool(mount_dir=args.dir, count=args.count, model_candidates=models)
         if res.get("ok") and isinstance(res.get("conv_ids"), list):
             reg = orch.register_pool_slots(args.dir, res["conv_ids"])
