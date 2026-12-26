@@ -158,21 +158,38 @@ class TestModelRouter(unittest.TestCase):
             cp_ver = subprocess.run([str(bin_path), "--version"], text=True, capture_output=True, check=True)
             ver_data = json.loads(cp_ver.stdout)
             self.assertTrue(ver_data["ok"])
-            self.assertEqual(ver_data["version"], "1.3.0")
+            self.assertEqual(ver_data["version"], "1.3.1")
 
-            # 同步校验包版本、plugin.json 与 MCP Server 版本一致为 1.3.0
+            # 同步校验包版本、plugin.json、CI 与 MCP Server 版本一致为 1.3.1
             from lib import __version__ as pkg_version
 
-            self.assertEqual(pkg_version, "1.3.0")
+            self.assertEqual(pkg_version, "1.3.1")
             plugin_meta = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
-            self.assertEqual(plugin_meta["version"], "1.3.0")
+            self.assertEqual(plugin_meta["version"], "1.3.1")
             mcp_src = (PLUGIN_ROOT / "bin" / "gemini-subagent-mcp").read_text(encoding="utf-8")
-            self.assertIn('"version": "1.3.0"', mcp_src)
+            self.assertIn('"version": "1.3.1"', mcp_src)
+            ci_src = (PLUGIN_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn('"version":"1.3.1"', ci_src)
+
+            # 校验 v1.3.1 Deep Research 自动点击与跨 Space 窗口枚举关键契约
+            swift_text = swift_src.read_text(encoding="utf-8")
+            for required_symbol in (
+                "kAXMainWindowAttribute, kAXFocusedWindowAttribute",
+                "collectNonSidebarPanes",
+                "hasCanvasEntryChip",
+                "triggerStartResearchWithVerification",
+                "ax_press_primary",
+                "ax_press_focused_retry",
+                "confirm_query_fallback",
+                "maxDepth: 34",
+                "axBool(el, kAXEnabledAttribute) != false",
+            ):
+                self.assertIn(required_symbol, swift_text)
 
             cp_help = subprocess.run([str(bin_path), "--help"], text=True, capture_output=True, check=True)
             help_data = json.loads(cp_help.stdout)
             self.assertTrue(help_data["ok"])
-            self.assertEqual(help_data["version"], "1.3.0")
+            self.assertEqual(help_data["version"], "1.3.1")
             for token in (
                 "check",
                 "ensure-worker-window",

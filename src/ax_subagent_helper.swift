@@ -6,7 +6,7 @@ import Foundation
 
 // MARK: - Constants & JSON Output
 
-let kHelperVersion = "1.3.0"
+let kHelperVersion = "1.3.1"
 let kGeminiBundleID = "com.google.GeminiMacOS"
 
 struct HelperOutput: Codable {
@@ -137,6 +137,35 @@ func axParent(_ el: AXUIElement) -> AXUIElement? {
     return asAXUIElement(axAttr(el, kAXParentAttribute))
 }
 
+func axActionNames(_ el: AXUIElement) -> [String] {
+    var namesRef: CFArray?
+    let err = AXUIElementCopyActionNames(el, &namesRef)
+    guard err == .success, let arr = namesRef as? [String] else { return [] }
+    return arr
+}
+
+func supportsAXPress(_ el: AXUIElement) -> Bool {
+    return axActionNames(el).contains(kAXPressAction)
+}
+
+func hasChildButton(_ el: AXUIElement, maxDepth: Int = 4) -> Bool {
+    for c in axChildren(el) {
+        if axFind(c, maxDepth: maxDepth, pred: { child in
+            let r = axString(child, kAXRoleAttribute)
+            return r == "AXButton" || r == "AXLink"
+        }) != nil {
+            return true
+        }
+    }
+    return false
+}
+
+func cleanAxText(_ raw: String) -> String {
+    return raw
+        .replacingOccurrences(of: "\u{FFFC}", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 @discardableResult
 func axPress(_ el: AXUIElement) -> AXError {
     return AXUIElementPerformAction(el, kAXPressAction as CFString)
@@ -221,13 +250,28 @@ func ensureGeminiRunning(autoLaunch: Bool, timeoutSec: Double = 12.0) -> (app: N
 }
 
 func getStandardWindows(_ axApp: AXUIElement) -> [AXUIElement] {
-    guard let wins = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
-    // 严格仅返回标准应用窗口 AXStandardWindow，彻底排除 Mini Chat (AXDialog)
-    return wins.filter { w in
-        let role = axString(w, kAXRoleAttribute)
-        let sub = axString(w, kAXSubroleAttribute)
-        return role == "AXWindow" && sub == "AXStandardWindow"
+    var result: [AXUIElement] = []
+    func appendIfStandard(_ candidate: AXUIElement) {
+        let role = axString(candidate, kAXRoleAttribute)
+        let sub = axString(candidate, kAXSubroleAttribute)
+        guard role == "AXWindow" && sub == "AXStandardWindow" else { return }
+        if !result.contains(where: { CFEqual($0, candidate) }) {
+            result.append(candidate)
+        }
     }
+    // 严格仅返回标准应用窗口 AXStandardWindow，彻底排除 Mini Chat (AXDialog)
+    if let wins = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] {
+        for w in wins {
+            appendIfStandard(w)
+        }
+    }
+    // 跨 macOS Space / 全屏桌面补充合并 MainWindow 与 FocusedWindow（CFEqual 去重）
+    for attr in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+        if let extra = asAXUIElement(axAttr(axApp, attr)) {
+            appendIfStandard(extra)
+        }
+    }
+    return result
 }
 
 func getMainWindow(_ axApp: AXUIElement) -> AXUIElement? {
@@ -967,6 +1011,33 @@ func findContentContainer(_ win: AXUIElement) -> AXUIElement {
     return panes.first ?? win
 }
 
+func collectNonSidebarPanes(_ win: AXUIElement) -> [AXUIElement] {
+    let panes = findSplitPanes(win)
+    if panes.count >= 2 {
+        return Array(panes.dropFirst())
+    }
+    return [findContentContainer(win)]
+}
+
+func collectNonSidebarContentTexts(_ win: AXUIElement, maxDepth: Int = 28) -> [String] {
+    var texts: [String] = []
+    for pane in collectNonSidebarPanes(win) {
+        collectContentTexts(pane, maxDepth: maxDepth, out: &texts)
+    }
+    return texts
+}
+
+func hasCanvasEntryChip(_ win: AXUIElement) -> Bool {
+    for pane in collectNonSidebarPanes(win) {
+        let found = axFind(pane, maxDepth: 28) { el in
+            let id = axString(el, "AXIdentifier")
+            return id == "canvas-entry-chip" || id == "canvas-open-button" || id == "canvas-panel-title"
+        }
+        if found != nil { return true }
+    }
+    return false
+}
+
 func isUiChromeNoise(_ raw: String, winTitle: String = "") -> Bool {
     let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if t.isEmpty { return true }
@@ -1103,9 +1174,10 @@ func detectRateLimitOrQuotaFromNodes(_ nodes: [String]) -> (rateLimited: Bool, q
 
 /// 检测 Gemini.app 内容区是否弹出服务端回合错误卡片 (id="chat.failedTurnErrorView")，并可按需点击“返回”清理死锁卡片。
 func inspectFailedTurnError(_ win: AXUIElement, dismissIfPresent: Bool = false) -> (present: Bool, message: String?, dismissed: Bool) {
-    let root = findContentContainer(win)
     var errNodes: [AXUIElement] = []
-    axFindAll(root, maxDepth: 20, pred: { axString($0, "AXIdentifier") == "chat.failedTurnErrorView" }, out: &errNodes)
+    for pane in collectNonSidebarPanes(win) {
+        axFindAll(pane, maxDepth: 24, pred: { axString($0, "AXIdentifier") == "chat.failedTurnErrorView" }, out: &errNodes)
+    }
     guard !errNodes.isEmpty else {
         return (false, nil, false)
     }
@@ -1144,7 +1216,9 @@ func inspectFailedTurnError(_ win: AXUIElement, dismissIfPresent: Bool = false) 
         _ = axPress(btn)
         dismissed = waitUntil(timeoutSec: 2.0, intervalMs: 80) {
             var left: [AXUIElement] = []
-            axFindAll(findContentContainer(win), maxDepth: 20, pred: { axString($0, "AXIdentifier") == "chat.failedTurnErrorView" }, out: &left)
+            for pane in collectNonSidebarPanes(win) {
+                axFindAll(pane, maxDepth: 24, pred: { axString($0, "AXIdentifier") == "chat.failedTurnErrorView" }, out: &left)
+            }
             return left.isEmpty
         }
     }
@@ -1278,53 +1352,255 @@ func activateDeepResearchTool(_ axApp: AXUIElement, _ win: AXUIElement) -> Bool 
     return isDeepResearchToolActive(win)
 }
 
-func findStartResearchButton(_ win: AXUIElement) -> AXUIElement? {
-    return axFind(win, maxDepth: 20) { el in
-        guard axString(el, kAXRoleAttribute) == "AXButton",
-              axBool(el, kAXEnabledAttribute) == true else { return false }
-        let id = axString(el, "AXIdentifier")
-        if id == "tab_stop_开始研究" || id == "tab_stop_Start research" { return true }
-        let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        return t == "开始研究" || t.lowercased() == "start research" || d == "开始研究" || d.lowercased() == "start research"
+func collectSubStaticTexts(_ root: AXUIElement, maxDepth: Int = 4, depth: Int = 0, out: inout [String]) {
+    if depth > maxDepth { return }
+    if depth > 0 {
+        let role = axString(root, kAXRoleAttribute)
+        if role == "AXStaticText" {
+            let v = cleanAxText(axString(root, kAXValueAttribute))
+            let d = cleanAxText(axString(root, kAXDescriptionAttribute))
+            let t = cleanAxText(axString(root, kAXTitleAttribute))
+            let picked = !v.isEmpty ? v : (!d.isEmpty ? d : t)
+            if !picked.isEmpty { out.append(picked) }
+        }
+    }
+    for c in axChildren(root) {
+        collectSubStaticTexts(c, maxDepth: maxDepth, depth: depth + 1, out: &out)
     }
 }
 
-func findEditPlanButton(_ win: AXUIElement) -> AXUIElement? {
-    return axFind(win, maxDepth: 20) { el in
-        guard axString(el, kAXRoleAttribute) == "AXButton",
-              axBool(el, kAXEnabledAttribute) == true else { return false }
-        let id = axString(el, "AXIdentifier")
-        if id == "tab_stop_修改计划" || id == "tab_stop_Edit plan" { return true }
-        let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        return t == "修改计划" || t.lowercased() == "edit plan" || d == "修改计划" || d.lowercased() == "edit plan"
+func axFindDeepResearchButton(_ root: AXUIElement, maxDepth: Int = 34, depth: Int = 0, pred: (AXUIElement) -> Bool) -> AXUIElement? {
+    if depth > maxDepth { return nil }
+    let role = axString(root, kAXRoleAttribute)
+    if role == "AXOutline" || role == "AXMenuBar" { return nil }
+    if pred(root) { return root }
+    for c in axChildren(root) {
+        if let found = axFindDeepResearchButton(c, maxDepth: maxDepth, depth: depth + 1, pred: pred) {
+            return found
+        }
     }
+    return nil
+}
+
+func findDeepResearchControlButton(
+    _ win: AXUIElement,
+    idSubstrings: [String],
+    textPrefixes: [String],
+    excludeTokens: [String] = []
+) -> AXUIElement? {
+    let matcher: (AXUIElement) -> Bool = { el in
+        let role = axString(el, kAXRoleAttribute)
+        if role == "AXButton" || role == "AXLink" {
+            guard axBool(el, kAXEnabledAttribute) != false else { return false }
+        } else if role == "AXGroup" {
+            guard axBool(el, kAXEnabledAttribute) != false,
+                  supportsAXPress(el),
+                  !hasChildButton(el) else { return false }
+        } else {
+            return false
+        }
+
+        if isPersistentUiChromeButton(el) { return false }
+
+        let id = cleanAxText(axString(el, "AXIdentifier"))
+        let idLow = id.lowercased()
+
+        var candidates: [String] = []
+        for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXHelpAttribute] {
+            let cleaned = cleanAxText(axString(el, attr))
+            if !cleaned.isEmpty { candidates.append(cleaned) }
+        }
+
+        var subTexts: [String] = []
+        collectSubStaticTexts(el, maxDepth: 4, out: &subTexts)
+        candidates.append(contentsOf: subTexts)
+        if subTexts.count >= 2 {
+            let joinedSpace = subTexts.joined(separator: " ")
+            let joinedTight = subTexts.joined(separator: "")
+            if !joinedSpace.isEmpty { candidates.append(joinedSpace) }
+            if !joinedTight.isEmpty && joinedTight != joinedSpace { candidates.append(joinedTight) }
+        }
+
+        if !excludeTokens.isEmpty {
+            let combinedLow = ([id] + candidates).joined(separator: " ").lowercased()
+            if excludeTokens.contains(where: { combinedLow.contains($0) }) {
+                return false
+            }
+        }
+
+        if !idLow.isEmpty && idSubstrings.contains(where: { idLow == $0 || idLow.contains($0) }) {
+            return true
+        }
+
+        for cand in candidates {
+            if cand.count > 28 { continue }
+            let low = cand.lowercased()
+            if textPrefixes.contains(where: { low == $0 || low.hasPrefix($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    let panes = collectNonSidebarPanes(win)
+    for pane in panes {
+        if let found = axFindDeepResearchButton(pane, maxDepth: 34, pred: matcher) {
+            return found
+        }
+    }
+    if panes.contains(where: { CFEqual($0, win) }) {
+        return nil
+    }
+    return axFindDeepResearchButton(win, maxDepth: 34, pred: matcher)
+}
+
+func findStartResearchButton(_ win: AXUIElement) -> AXUIElement? {
+    return findDeepResearchControlButton(
+        win,
+        idSubstrings: [
+            "tab_stop_开始研究",
+            "tab_stop_start research",
+            "deep_research_confirm",
+            "start_research",
+        ],
+        textPrefixes: [
+            "开始研究",
+            "启动研究",
+            "开始深度研究",
+            "start research",
+            "start deep research",
+            "begin research",
+        ],
+        excludeTokens: ["without", "不使用", "try again", "重试"]
+    )
+}
+
+func findEditPlanButton(_ win: AXUIElement) -> AXUIElement? {
+    return findDeepResearchControlButton(
+        win,
+        idSubstrings: [
+            "tab_stop_修改计划",
+            "tab_stop_edit plan",
+            "deep_research_edit",
+            "edit_plan",
+        ],
+        textPrefixes: [
+            "修改计划",
+            "编辑计划",
+            "修改研究计划",
+            "edit plan",
+            "edit the research plan",
+            "edit research plan",
+        ]
+    )
 }
 
 func isDeepResearchStillRunning(_ win: AXUIElement) -> Bool {
     if findStopButton(win) != nil { return true }
-    var texts: [String] = []
-    collectContentTexts(findContentContainer(win), maxDepth: 16, out: &texts)
-    let tail = texts.suffix(6).joined(separator: " ").lowercased()
-    return tail.contains("正在研究") || tail.contains("researching") || tail.contains("正在加载研究计划") || tail.contains("loading research plan")
+    let texts = collectNonSidebarContentTexts(win, maxDepth: 28)
+    let tail = texts.suffix(10).joined(separator: " ").lowercased()
+    let markers = [
+        "正在研究",
+        "正在研究网站",
+        "个网站",
+        "正在加载研究计划",
+        "预计需要",
+        "researching",
+        "loading research plan",
+        "estimating time",
+    ]
+    guard markers.contains(where: { tail.contains($0) }) else { return false }
+    // 若无 stop_button 且「开始研究」按钮仍在可点击态，说明末段仅是计划卡片内的静态文案（如“预计需要/个网站”），并非正在执行
+    return findStartResearchButton(win) == nil
+}
+
+func extractDeepResearchPlanText(_ win: AXUIElement) -> String {
+    let winTitle = axString(win, kAXTitleAttribute)
+    let isolatedToolChips: Set<String> = ["研究", "research", "deep research", "深度研究"]
+    let rawTexts = collectNonSidebarContentTexts(win, maxDepth: 32)
+    let filtered = rawTexts.compactMap { raw -> String? in
+        let cleaned = cleanAxText(raw)
+        if cleaned.isEmpty { return nil }
+        if isUiChromeNoise(cleaned, winTitle: winTitle) { return nil }
+        if isolatedToolChips.contains(cleaned.lowercased()) { return nil }
+        return cleaned
+    }
+    return filtered.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// 三级生效校验点击 Deep Research「开始研究」按钮（axPress -> 重抓焦点再按 -> confirmButtonQuery 发送“开始研究”兜底）。
+func triggerStartResearchWithVerification(_ axApp: AXUIElement, _ win: AXUIElement) -> (ok: Bool, method: String, error: String?) {
+    _ = axApp
+    func isStarted() -> Bool {
+        return findStartResearchButton(win) == nil || isDeepResearchStillRunning(win) || hasCanvasEntryChip(win)
+    }
+
+    // Step 1: 静默设为主窗并对当前 startBtn 执行 axPress + 3.0s 生效校验
+    if let startBtn = findStartResearchButton(win) {
+        setAppMainWindowQuietly(win)
+        _ = axPress(startBtn)
+        if waitUntil(timeoutSec: 3.0, intervalMs: 120, cond: { isStarted() }) {
+            return (true, "ax_press_primary", nil)
+        }
+    } else if isStarted() {
+        return (true, "ax_press_primary", nil)
+    }
+
+    // Step 2: 重抓最新按钮句柄（防 SwiftUI 重绘句柄失效），设焦点后再按；失败时尝试向内部 maxDepth=3 首个可按子元素执行 axPress
+    if let freshBtn = findStartResearchButton(win) {
+        setAppMainWindowQuietly(win)
+        _ = AXUIElementSetAttributeValue(freshBtn, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        usleep(80_000)
+        let pressErr = axPress(freshBtn)
+        if pressErr != .success {
+            var innerPressable: AXUIElement? = nil
+            for child in axChildren(freshBtn) {
+                if let hit = axFind(child, maxDepth: 2, pred: { supportsAXPress($0) }) {
+                    innerPressable = hit
+                    break
+                }
+            }
+            if let inner = innerPressable {
+                _ = axPress(inner)
+            }
+        }
+        if waitUntil(timeoutSec: 3.5, intervalMs: 120, cond: { isStarted() }) {
+            return (true, "ax_press_focused_retry", nil)
+        }
+    } else if isStarted() {
+        return (true, "ax_press_focused_retry", nil)
+    }
+
+    // Step 3: 官方 confirmButtonQuery 协议级兜底——发送“开始研究” + 5.0s 生效校验
+    if findStartResearchButton(win) != nil && findComposerTextArea(win) != nil {
+        let fallbackSend = writeAndSendPrompt(win, prompt: "开始研究")
+        if fallbackSend.ok || fallbackSend.maybeSent {
+            if waitUntil(timeoutSec: 5.0, intervalMs: 150, cond: { isStarted() }) {
+                return (true, "confirm_query_fallback", nil)
+            }
+        }
+    } else if isStarted() {
+        return (true, "confirm_query_fallback", nil)
+    }
+
+    return (false, "none", "已定位 Deep Research 开始研究按钮但三次触发均未生效")
 }
 
 func extractCanvasContent(_ win: AXUIElement, preferCode: Bool) -> (content: String?, mode: String?) {
     // 1. 若右侧 Canvas 尚未打开，点击 canvas-entry-chip 或 canvas-open-button 展开
-    let hasCanvasPanel = axFind(win, maxDepth: 16, pred: { el in
+    let hasCanvasPanel = axFind(win, maxDepth: 24, pred: { el in
         let id = axString(el, "AXIdentifier")
         return id == "canvas-panel-title" || id == "canvas-close-button"
     }) != nil
 
     if !hasCanvasPanel {
-        if let entry = axFind(win, maxDepth: 20, pred: { el in
+        if let entry = axFind(win, maxDepth: 28, pred: { el in
             let id = axString(el, "AXIdentifier")
             return id == "canvas-entry-chip" || id == "canvas-open-button"
         }) {
             _ = axPress(entry)
             _ = waitUntil(timeoutSec: 4.0, intervalMs: 120) {
-                axFind(win, maxDepth: 16, pred: { el in
+                axFind(win, maxDepth: 24, pred: { el in
                     let id = axString(el, "AXIdentifier")
                     return id == "canvas-panel-title" || id == "canvas-close-button"
                 }) != nil
@@ -2446,6 +2722,10 @@ if cmd == "run-deep-research" {
         emitAndExit(out)
     }
 
+    let drStartTime = CFAbsoluteTimeGetCurrent()
+    let rawPlanWaitSec = min(max(300.0, timeoutSec * 0.6), max(180.0, timeoutSec))
+    let planWaitSec = min(rawPlanWaitSec, timeoutSec)
+
     var trackedConvId = argValue("--conv-id")
     var capturedPlan = ""
     var actualModel = ""
@@ -2512,32 +2792,92 @@ if cmd == "run-deep-research" {
             return false
         }
 
-        let planReady = waitUntil(timeoutSec: min(120.0, timeoutSec), intervalMs: 400) {
-            if findStartResearchButton(win) != nil { return true }
-            var nodes: [String] = []
-            collectContentTexts(findContentContainer(win), maxDepth: 16, out: &nodes)
+        let planStartTime = CFAbsoluteTimeGetCurrent()
+        var planReady = false
+        var planRateFlags: (rateLimited: Bool, quotaExhausted: Bool) = (false, false)
+        var planFailedErrMsg: String? = nil
+
+        while true {
+            if findStartResearchButton(win) != nil {
+                planReady = true
+                break
+            }
+            let failedErr = inspectFailedTurnError(win, dismissIfPresent: false)
+            if failedErr.present {
+                planFailedErrMsg = failedErr.message ?? "Gemini.app Deep Research 返回服务端回合错误卡片"
+                break
+            }
+            let nodes = collectNonSidebarContentTexts(win, maxDepth: 28)
             let flags = detectRateLimitOrQuotaFromNodes(Array(nodes.suffix(4)))
-            return flags.rateLimited || flags.quotaExhausted
+            if flags.rateLimited || flags.quotaExhausted {
+                planRateFlags = flags
+                break
+            }
+
+            let now = CFAbsoluteTimeGetCurrent()
+            let planElapsed = now - planStartTime
+            let totalElapsed = now - drStartTime
+            if planElapsed >= planWaitSec {
+                // 仍在活跃思考（stop_button 未消失）且总耗时未超 timeoutSec * 0.85 时继续延展等待
+                if findStopButton(win) == nil || totalElapsed >= timeoutSec * 0.85 {
+                    break
+                }
+            }
+            if totalElapsed >= timeoutSec {
+                break
+            }
+            usleep(400_000)
         }
 
-        var planTexts: [String] = []
-        collectContentTexts(findContentContainer(win), maxDepth: 18, out: &planTexts)
-        let flags = detectRateLimitOrQuotaFromNodes(Array(planTexts.suffix(4)))
-        if flags.rateLimited || flags.quotaExhausted {
+        if !planReady && planFailedErrMsg == nil && !planRateFlags.rateLimited && !planRateFlags.quotaExhausted {
+            let graceSec = min(2.0, max(0.0, timeoutSec - (CFAbsoluteTimeGetCurrent() - drStartTime)))
+            if graceSec > 0 && waitUntil(timeoutSec: graceSec, intervalMs: 200, cond: { findStartResearchButton(win) != nil }) {
+                planReady = true
+            }
+        }
+
+        if let errMsg = planFailedErrMsg {
             finishDr(HelperOutput(
                 ok: false,
-                code: 19,
-                error: flags.quotaExhausted ? "Deep Research 配额已达上限" : "Deep Research 触发限流",
+                code: 18,
+                error: errMsg,
                 app_auto_launched: runRes.launched,
                 model_actual: actualModel.isEmpty ? nil : actualModel,
-                rate_limited: flags.rateLimited,
-                quota_exhausted: flags.quotaExhausted,
                 conv_id: trackedConvId
             ))
         }
 
-        capturedPlan = planTexts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let postPlanNodes = collectNonSidebarContentTexts(win, maxDepth: 28)
+        let postFlags = detectRateLimitOrQuotaFromNodes(Array(postPlanNodes.suffix(4)))
+        let finalRateLimited = planRateFlags.rateLimited || postFlags.rateLimited
+        let finalQuotaExhausted = planRateFlags.quotaExhausted || postFlags.quotaExhausted
+        if finalRateLimited || finalQuotaExhausted {
+            finishDr(HelperOutput(
+                ok: false,
+                code: 19,
+                error: finalQuotaExhausted ? "Deep Research 配额已达上限" : "Deep Research 触发限流",
+                app_auto_launched: runRes.launched,
+                model_actual: actualModel.isEmpty ? nil : actualModel,
+                rate_limited: finalRateLimited,
+                quota_exhausted: finalQuotaExhausted,
+                conv_id: trackedConvId
+            ))
+        }
+
+        capturedPlan = extractDeepResearchPlanText(win)
         if !planReady || findStartResearchButton(win) == nil {
+            let lateFailed = inspectFailedTurnError(win, dismissIfPresent: false)
+            if lateFailed.present {
+                finishDr(HelperOutput(
+                    ok: false,
+                    code: 18,
+                    error: lateFailed.message ?? "Gemini.app Deep Research 返回服务端回合错误卡片",
+                    app_auto_launched: runRes.launched,
+                    model_actual: actualModel.isEmpty ? nil : actualModel,
+                    research_plan: capturedPlan.isEmpty ? nil : capturedPlan,
+                    conv_id: trackedConvId
+                ))
+            }
             finishDr(HelperOutput(
                 ok: false,
                 code: 16,
@@ -2568,6 +2908,12 @@ if cmd == "run-deep-research" {
             if ensureSidebarOpen(win), let slot = findSidebarConv(win, convId: cid) {
                 _ = axPress(slot.el)
                 usleep(350_000)
+                _ = waitUntil(timeoutSec: 3.0, intervalMs: 150) {
+                    findStartResearchButton(win) != nil ||
+                        findEditPlanButton(win) != nil ||
+                        isDeepResearchStillRunning(win) ||
+                        hasCanvasEntryChip(win)
+                }
             }
         }
         actualModel = readModelName(win)
@@ -2583,10 +2929,9 @@ if cmd == "run-deep-research" {
             finishDr(HelperOutput(ok: false, code: 16, error: "未找到 Deep Research 修改计划按钮（tab_stop_修改计划 / Edit plan）", conv_id: trackedConvId))
         }
 
-        var preEditTexts: [String] = []
-        collectContentTexts(findContentContainer(win), maxDepth: 18, out: &preEditTexts)
-        let preEditJoined = preEditTexts.joined(separator: "\n")
+        let preEditJoined = collectNonSidebarContentTexts(win, maxDepth: 28).joined(separator: "\n")
 
+        setAppMainWindowQuietly(win)
         _ = axPress(editBtn)
         usleep(350_000)
         let editSend = writeAndSendPrompt(win, prompt: editPrompt)
@@ -2607,28 +2952,60 @@ if cmd == "run-deep-research" {
                 sawOldButtonGoneOrBusy = true
                 return true
             }
-            var curTexts: [String] = []
-            collectContentTexts(findContentContainer(win), maxDepth: 18, out: &curTexts)
-            return curTexts.joined(separator: "\n") != preEditJoined
+            let curJoined = collectNonSidebarContentTexts(win, maxDepth: 28).joined(separator: "\n")
+            return curJoined != preEditJoined
         }
 
+        let editStartTime = CFAbsoluteTimeGetCurrent()
         var editRateFlags: (rateLimited: Bool, quotaExhausted: Bool) = (false, false)
-        let revisedReady = waitUntil(timeoutSec: min(120.0, timeoutSec), intervalMs: 400) {
-            var curTexts: [String] = []
-            collectContentTexts(findContentContainer(win), maxDepth: 18, out: &curTexts)
+        var editFailedErrMsg: String? = nil
+        var revisedReady = false
+
+        while true {
+            let failedErr = inspectFailedTurnError(win, dismissIfPresent: false)
+            if failedErr.present {
+                editFailedErrMsg = failedErr.message ?? "Gemini.app Deep Research 计划修订返回服务端回合错误卡片"
+                break
+            }
+            let curTexts = collectNonSidebarContentTexts(win, maxDepth: 28)
             let curJoined = curTexts.joined(separator: "\n")
             let busy = isDeepResearchStillRunning(win)
             if !busy {
                 let flags = detectRateLimitOrQuotaFromNodes(Array(curTexts.suffix(4)))
                 if flags.rateLimited || flags.quotaExhausted {
                     editRateFlags = flags
-                    return true
+                    break
                 }
             } else {
                 sawOldButtonGoneOrBusy = true
             }
-            guard !busy, findStartResearchButton(win) != nil else { return false }
-            return sawOldButtonGoneOrBusy || curJoined != preEditJoined
+            if !busy && findStartResearchButton(win) != nil && (sawOldButtonGoneOrBusy || curJoined != preEditJoined) {
+                revisedReady = true
+                break
+            }
+
+            let now = CFAbsoluteTimeGetCurrent()
+            let editElapsed = now - editStartTime
+            let totalElapsed = now - drStartTime
+            if editElapsed >= planWaitSec {
+                if findStopButton(win) == nil || totalElapsed >= timeoutSec * 0.85 {
+                    break
+                }
+            }
+            if totalElapsed >= timeoutSec {
+                break
+            }
+            usleep(400_000)
+        }
+
+        if let errMsg = editFailedErrMsg {
+            finishDr(HelperOutput(
+                ok: false,
+                code: 18,
+                error: errMsg,
+                model_actual: actualModel.isEmpty ? nil : actualModel,
+                conv_id: trackedConvId
+            ))
         }
         if editRateFlags.rateLimited || editRateFlags.quotaExhausted {
             finishDr(HelperOutput(
@@ -2651,12 +3028,33 @@ if cmd == "run-deep-research" {
             ))
         }
 
-        var updatedPlanTexts: [String] = []
-        collectContentTexts(findContentContainer(win), maxDepth: 18, out: &updatedPlanTexts)
-        capturedPlan = updatedPlanTexts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        capturedPlan = extractDeepResearchPlanText(win)
     }
 
-    guard let startBtn = findStartResearchButton(win) else {
+    var preStartSet: Set<String> = []
+    var startTriggerMethod = "already_running"
+
+    if findStartResearchButton(win) != nil {
+        let preStartTexts = collectNonSidebarContentTexts(win, maxDepth: 28)
+        preStartSet = Set(preStartTexts.map { cleanAxText($0) }.filter { !$0.isEmpty })
+
+        let triggerRes = triggerStartResearchWithVerification(axApp, win)
+        if !triggerRes.ok {
+            finishDr(HelperOutput(
+                ok: false,
+                code: 16,
+                error: triggerRes.error ?? "已定位 Deep Research 开始研究按钮但三次触发均未生效",
+                app_auto_launched: runRes.launched,
+                model_actual: actualModel.isEmpty ? nil : actualModel,
+                research_plan: capturedPlan.isEmpty ? nil : capturedPlan,
+                conv_id: trackedConvId
+            ))
+        }
+        startTriggerMethod = triggerRes.method
+        usleep(300_000)
+    } else if phase == "confirm" && (isDeepResearchStillRunning(win) || hasCanvasEntryChip(win)) {
+        // phase == "confirm" 优雅衔接：研究已在运行或已生成 Canvas 芯片，跳过点击直接进入完成等待循环（不快照 preStartSet 以免截断流式正文）
+    } else {
         finishDr(HelperOutput(
             ok: false,
             code: 16,
@@ -2666,33 +3064,34 @@ if cmd == "run-deep-research" {
         ))
     }
 
-    var preStartTexts: [String] = []
-    collectContentTexts(findContentContainer(win), maxDepth: 20, out: &preStartTexts)
-    let preStartSet = Set(preStartTexts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-
-    _ = axPress(startBtn)
-    usleep(500_000)
-
-    // 单主窗口全程持锁等待 Deep Research 完成（Canvas 与无 Canvas 新增正文双稳态收敛 + 限流/配额早退）
-    let deadline = CFAbsoluteTimeGetCurrent() + timeoutSec
+    // 单主窗口全程持锁等待 Deep Research 完成（Canvas 与无 Canvas 新增正文双稳态收敛 + 服务端错误/限流早退）
+    let deadline = drStartTime + timeoutSec
     var canvasReadyTicks = 0
     var textStableTicks = 0
     var lastDeltaJoined = ""
     var finished = false
     while CFAbsoluteTimeGetCurrent() < deadline {
         let busy = isDeepResearchStillRunning(win)
-        let hasCanvas = axFind(win, maxDepth: 18, pred: { el in
-            let id = axString(el, "AXIdentifier")
-            return id == "canvas-entry-chip" || id == "canvas-open-button"
-        }) != nil
+        let hasCanvas = hasCanvasEntryChip(win)
 
-        var curTexts: [String] = []
-        collectContentTexts(findContentContainer(win), maxDepth: 18, out: &curTexts)
+        let curTexts = collectNonSidebarContentTexts(win, maxDepth: 28)
         let deltaNodes = curTexts
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { cleanAxText($0) }
             .filter { !$0.isEmpty && !preStartSet.contains($0) }
 
         if !busy {
+            let failedErr = inspectFailedTurnError(win, dismissIfPresent: false)
+            if failedErr.present {
+                finishDr(HelperOutput(
+                    ok: false,
+                    code: 18,
+                    error: failedErr.message ?? "Gemini.app Deep Research 返回服务端回合错误卡片",
+                    app_auto_launched: runRes.launched,
+                    model_actual: actualModel.isEmpty ? nil : actualModel,
+                    research_plan: capturedPlan.isEmpty ? nil : capturedPlan,
+                    conv_id: trackedConvId
+                ))
+            }
             let flags = detectRateLimitOrQuotaFromNodes(Array(deltaNodes.suffix(4)))
             if flags.rateLimited || flags.quotaExhausted {
                 finishDr(HelperOutput(
@@ -2741,10 +3140,9 @@ if cmd == "run-deep-research" {
     }
 
     let canvasRes = extractCanvasContent(win, preferCode: false)
-    var bodyTexts: [String] = []
-    collectContentTexts(findContentContainer(win), maxDepth: 20, out: &bodyTexts)
+    let bodyTexts = collectNonSidebarContentTexts(win, maxDepth: 32)
     let deltaFallback = bodyTexts
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .map { cleanAxText($0) }
         .filter { !$0.isEmpty && !preStartSet.contains($0) }
         .joined(separator: "\n")
     let finalReport = (canvasRes.content?.isEmpty == false) ? canvasRes.content! : deltaFallback
@@ -2765,7 +3163,7 @@ if cmd == "run-deep-research" {
     finishDr(HelperOutput(
         ok: true,
         code: 0,
-        message: "Deep Research 完成并已提取报告",
+        message: "Deep Research 完成并已提取报告（trigger=\(startTriggerMethod)）",
         app_auto_launched: runRes.launched,
         model_actual: actualModel.isEmpty ? nil : actualModel,
         model_changed: modelChanged,
