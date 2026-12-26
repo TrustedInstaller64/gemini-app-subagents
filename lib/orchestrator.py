@@ -407,10 +407,20 @@ class SubprocessAxBackend:
         conv_id: str,
         approve_verified_card: bool = False,
         expected_card_sha256: str = "",
+        prefer_always_allow: bool = False,
+        deny_card: bool = False,
     ) -> Dict[str, Any]:
+        if approve_verified_card and deny_card:
+            raise ValueError("approve_verified_card 与 deny_card 不能同时为 True")
         args = ["poll-task-slot", "--conv-id", conv_id]
         if approve_verified_card:
             args.append("--approve-verified-card")
+            if prefer_always_allow:
+                args.append("--prefer-always-allow")
+            if expected_card_sha256:
+                args.extend(["--expected-card-sha256", expected_card_sha256])
+        elif deny_card:
+            args.append("--deny-card")
             if expected_card_sha256:
                 args.extend(["--expected-card-sha256", expected_card_sha256])
         return self._exec(args, timeout_sec=20.0)
