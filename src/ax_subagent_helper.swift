@@ -1625,7 +1625,38 @@ func isShowDetailsButton(_ el: AXUIElement) -> Bool {
     }
 }
 
+func isPersistentUiChromeButton(_ el: AXUIElement) -> Bool {
+    let (id, labels) = normalizedButtonLabels(el)
+    let idLow = id.lowercased()
+    let persistentIds: Set<String> = [
+        "send_button",
+        "stop_button",
+        "mic_button",
+        "stc_button",
+        "tempchat_button",
+        "tab_stop_model_selector",
+        "copy-button",
+        "sidebar_toggle",
+        "canvas-close-button",
+    ]
+    if persistentIds.contains(idLow) { return true }
+    let persistentPrefixes = [
+        "chat-input-mode-",
+        "sidebar.",
+        "thumb-up-",
+        "thumb-down-",
+        "zero_state_",
+    ]
+    if persistentPrefixes.contains(where: { idLow.hasPrefix($0) }) { return true }
+    let chromeLabelHits = ["移除工具", "移除此选择", "remove tool", "remove selection", "remove this selection"]
+    return labels.contains { lbl in
+        let low = lbl.lowercased()
+        return chromeLabelHits.contains(where: { low.contains($0) })
+    }
+}
+
 func isCardActionButton(_ el: AXUIElement) -> Bool {
+    if isPersistentUiChromeButton(el) { return false }
     if isAllowOnceButton(el) || isAlwaysAllowButton(el) || isDenyButton(el) { return true }
     guard axString(el, kAXRoleAttribute) == "AXButton",
           axBool(el, kAXEnabledAttribute) == true else { return false }
@@ -1733,6 +1764,14 @@ func inspectConfirmationCard(
                   !CFEqual(container, win),
                   !CFEqual(container, content) else { break }
 
+            // 非 Sheet 场景下禁止爬升至整页对话滚动区或包含输入框的祖先容器，防止捕获常驻按钮或污染正文
+            if scopeSheet == nil {
+                if axString(container, kAXRoleAttribute) == "AXScrollArea" ||
+                    axFind(container, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXTextArea" }) != nil {
+                    break
+                }
+            }
+
             var allowOnceBtns: [AXUIElement] = []
             var alwaysAllowBtns: [AXUIElement] = []
             var denyBtns: [AXUIElement] = []
@@ -1759,6 +1798,7 @@ func inspectConfirmationCard(
             if !actionBtns.isEmpty {
                 resolvedContainer = container
                 hasActionBtn = true
+                break
             } else if let sheet = scopeSheet, CFEqual(container, sheet) {
                 resolvedContainer = container
             }
@@ -1782,32 +1822,34 @@ func inspectConfirmationCard(
               !CFEqual(cardBox, win),
               !CFEqual(cardBox, content) else { continue }
 
-        // 自动展开折叠的“显示详情 / 展开 / Show details / See more / REMY_CONFIRMATION_CARD_SHOW_DETAILS”后再采集正文与计算 SHA-256
-        var showDetailBtns: [AXUIElement] = []
-        axFindAll(cardBox, maxDepth: 6, pred: isShowDetailsButton, out: &showDetailBtns)
-        if let expandBtn = showDetailBtns.first {
-            var beforeTexts: [String] = []
-            collectContentTexts(cardBox, maxDepth: 6, skipEl: titleEl, out: &beforeTexts)
-            if axPress(expandBtn) == .success {
-                _ = waitUntil(timeoutSec: 0.6, intervalMs: 60) {
-                    var remBtns: [AXUIElement] = []
-                    axFindAll(cardBox, maxDepth: 6, pred: isShowDetailsButton, out: &remBtns)
-                    if remBtns.isEmpty { return true }
-                    var nowTexts: [String] = []
-                    collectContentTexts(cardBox, maxDepth: 6, skipEl: titleEl, out: &nowTexts)
-                    return nowTexts.count > beforeTexts.count
+        // 仅对允许自动交互的卡片自动展开折叠详情；payment_auth / user_ui_dialog 严格遵循“静默不触碰”不变量
+        if match.canApprove || match.canDeny {
+            var showDetailBtns: [AXUIElement] = []
+            axFindAll(cardBox, maxDepth: 6, pred: isShowDetailsButton, out: &showDetailBtns)
+            if let expandBtn = showDetailBtns.first {
+                var beforeTexts: [String] = []
+                collectContentTexts(cardBox, maxDepth: 6, skipEl: titleEl, out: &beforeTexts)
+                if axPress(expandBtn) == .success {
+                    _ = waitUntil(timeoutSec: 0.6, intervalMs: 60) {
+                        var remBtns: [AXUIElement] = []
+                        axFindAll(cardBox, maxDepth: 6, pred: isShowDetailsButton, out: &remBtns)
+                        if remBtns.isEmpty { return true }
+                        var nowTexts: [String] = []
+                        collectContentTexts(cardBox, maxDepth: 6, skipEl: titleEl, out: &nowTexts)
+                        return nowTexts.count > beforeTexts.count
+                    }
+                    usleep(100_000)
+                    // 展开后重采按钮引用，避免视图重排导致旧 AX 元素失效
+                    var refreshedOnce: [AXUIElement] = []
+                    var refreshedAlways: [AXUIElement] = []
+                    var refreshedDeny: [AXUIElement] = []
+                    axFindAll(cardBox, maxDepth: 6, pred: isAllowOnceButton, out: &refreshedOnce)
+                    axFindAll(cardBox, maxDepth: 6, pred: isAlwaysAllowButton, out: &refreshedAlways)
+                    axFindAll(cardBox, maxDepth: 6, pred: isDenyButton, out: &refreshedDeny)
+                    if refreshedOnce.count <= 1 { allowOnceBtn = refreshedOnce.first ?? allowOnceBtn }
+                    if refreshedAlways.count <= 1 { alwaysAllowBtn = refreshedAlways.first ?? alwaysAllowBtn }
+                    if refreshedDeny.count <= 1 { denyBtn = refreshedDeny.first ?? denyBtn }
                 }
-                usleep(100_000)
-                // 展开后重采按钮引用，避免视图重排导致旧 AX 元素失效
-                var refreshedOnce: [AXUIElement] = []
-                var refreshedAlways: [AXUIElement] = []
-                var refreshedDeny: [AXUIElement] = []
-                axFindAll(cardBox, maxDepth: 6, pred: isAllowOnceButton, out: &refreshedOnce)
-                axFindAll(cardBox, maxDepth: 6, pred: isAlwaysAllowButton, out: &refreshedAlways)
-                axFindAll(cardBox, maxDepth: 6, pred: isDenyButton, out: &refreshedDeny)
-                if refreshedOnce.count <= 1 { allowOnceBtn = refreshedOnce.first ?? allowOnceBtn }
-                if refreshedAlways.count <= 1 { alwaysAllowBtn = refreshedAlways.first ?? alwaysAllowBtn }
-                if refreshedDeny.count <= 1 { denyBtn = refreshedDeny.first ?? denyBtn }
             }
         }
 
