@@ -29,7 +29,7 @@
     },
     "writing": {
       "primary": "Hydrogen",
-      "fallbacks": ["Carbon High", "Carbon", "Neon"],
+      "fallbacks": ["Helium", "Carbon High", "Carbon", "Neon"],
       "description": "文档、降 AIGC 率、自然语言表述固定 Hydrogen"
     },
     "general": {

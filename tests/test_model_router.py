@@ -13,6 +13,7 @@ from lib.model_router import (
     classify_task_type,
     infer_execution_mode,
     model_matches_target,
+    normalize_task_mode_candidates,
     parse_model_spec,
     resolve_model_plan,
 )
@@ -51,6 +52,7 @@ class TestModelRouter(unittest.TestCase):
             plan = resolve_model_plan(task_type="auto", prompt=prompt)
             self.assertEqual(plan["task_type"], "writing", msg=f"failed prompt={prompt}")
             self.assertEqual(plan["primary"], "Hydrogen")
+            self.assertIn("Helium", plan["fallbacks"])
 
     def test_general_aggressive_high_tier_default(self) -> None:
         plan = resolve_model_plan(task_type="auto", prompt="帮我设计一个复杂分布式共识算法的数学直觉推导")
@@ -62,6 +64,32 @@ class TestModelRouter(unittest.TestCase):
     def test_explicit_model_override(self) -> None:
         plan = resolve_model_plan(task_type="writing", prompt="润色", explicit_model="Carbon High")
         self.assertEqual(plan["primary"], "Carbon High")
+
+    def test_task_mode_strips_thinking_tiers_and_dedups_families(self) -> None:
+        self.assertEqual(
+            normalize_task_mode_candidates(["Neon High", "Neon", "Carbon High", "Auto", "氦", "碳 高"]),
+            ["Neon", "Carbon", "Helium"],
+        )
+        plan_code = resolve_model_plan(task_type="code", prompt="重构模块", execution_mode="task")
+        self.assertEqual(plan_code["primary"], "Neon")
+        self.assertEqual(plan_code["candidate_chain"], ["Neon", "Carbon"])
+
+        plan_explicit = resolve_model_plan(
+            task_type="deep-review",
+            prompt="审查代码",
+            explicit_model="Carbon High",
+            execution_mode="task",
+        )
+        self.assertEqual(plan_explicit["primary"], "Carbon")
+        self.assertEqual(plan_explicit["candidate_chain"], ["Carbon", "Neon"])
+        for cand in plan_explicit["candidate_chain"]:
+            self.assertNotIn("High", cand)
+            self.assertNotIn("Medium", cand)
+            self.assertNotIn("Low", cand)
+
+        plan_writing_task = resolve_model_plan(task_type="writing", prompt="撰写文档", execution_mode="task")
+        self.assertEqual(plan_writing_task["primary"], "Hydrogen")
+        self.assertEqual(plan_writing_task["candidate_chain"], ["Hydrogen", "Helium", "Carbon", "Neon"])
 
     def test_classify_heuristics_and_mode_inference(self) -> None:
         self.assertEqual(classify_task_type("auto", "请对这次 diff 做深度审核和安全审计"), "deep-review")
@@ -130,20 +158,89 @@ class TestModelRouter(unittest.TestCase):
             cp_ver = subprocess.run([str(bin_path), "--version"], text=True, capture_output=True, check=True)
             ver_data = json.loads(cp_ver.stdout)
             self.assertTrue(ver_data["ok"])
-            self.assertEqual(ver_data["version"], "1.2.0")
+            self.assertEqual(ver_data["version"], "1.3.1")
+
+            # 同步校验包版本、plugin.json、CI 与 MCP Server 版本一致为 1.3.1
+            from lib import __version__ as pkg_version
+
+            self.assertEqual(pkg_version, "1.3.1")
+            plugin_meta = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
+            self.assertEqual(plugin_meta["version"], "1.3.1")
+            mcp_src = (PLUGIN_ROOT / "bin" / "gemini-subagent-mcp").read_text(encoding="utf-8")
+            self.assertIn('"version": "1.3.1"', mcp_src)
+            ci_src = (PLUGIN_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn('"version":"1.3.1"', ci_src)
+
+            # 校验 v1.3.1 Deep Research 自动点击与跨 Space 窗口枚举关键契约
+            swift_text = swift_src.read_text(encoding="utf-8")
+            for required_symbol in (
+                "kAXMainWindowAttribute, kAXFocusedWindowAttribute",
+                "collectNonSidebarPanes",
+                "hasCanvasEntryChip",
+                "triggerStartResearchWithVerification",
+                "ax_press_primary",
+                "ax_press_focused_retry",
+                "confirm_query_fallback",
+                "maxDepth: 34",
+                "axBool(el, kAXEnabledAttribute) != false",
+            ):
+                self.assertIn(required_symbol, swift_text)
+
+            # CR-01 防回归：isDeepResearchStillRunning 禁止包含非进行时静态词，并在无 stop_button 时短路 Canvas 芯片
+            running_fn_start = swift_text.index("func isDeepResearchStillRunning(")
+            running_fn_end = swift_text.index("func extractDeepResearchPlanText(", running_fn_start)
+            running_fn_body = swift_text[running_fn_start:running_fn_end]
+            self.assertIn("if hasCanvasEntryChip(win) { return false }", running_fn_body)
+            for forbidden_static_token in ('"个网站"', '"预计需要"', '"estimating time"'):
+                self.assertNotIn(forbidden_static_token, running_fn_body)
 
             cp_help = subprocess.run([str(bin_path), "--help"], text=True, capture_output=True, check=True)
             help_data = json.loads(cp_help.stdout)
             self.assertTrue(help_data["ok"])
-            for subcmd in (
+            self.assertEqual(help_data["version"], "1.3.1")
+            for token in (
+                "check",
+                "ensure-worker-window",
                 "run-temp-chat",
+                "--standard-chat",
+                "--delete-chat",
                 "run-deep-research",
                 "run-canvas",
+                "prepare-task-pool",
                 "dispatch-task-slot",
                 "poll-task-slot",
+                "--approve-verified-card",
+                "--prefer-always-allow",
+                "--deny-card",
+                "--expected-card-sha256",
                 "test-model-match",
             ):
-                self.assertIn(subcmd, help_data["message"])
+                self.assertIn(token, help_data["message"])
+
+            # 校验 poll-task-slot 前置 CLI 参数约束（零 GUI 依赖）
+            cp_missing = subprocess.run([str(bin_path), "poll-task-slot"], text=True, capture_output=True)
+            self.assertEqual(cp_missing.returncode, 2)
+            missing_data = json.loads(cp_missing.stdout)
+            self.assertFalse(missing_data["ok"])
+            self.assertIn("--conv-id", missing_data["error"])
+
+            cp_conflict = subprocess.run(
+                [
+                    str(bin_path),
+                    "poll-task-slot",
+                    "--conv-id",
+                    "sidebar.conversation.demo",
+                    "--approve-verified-card",
+                    "--deny-card",
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(cp_conflict.returncode, 2)
+            conflict_data = json.loads(cp_conflict.stdout)
+            self.assertFalse(conflict_data["ok"])
+            self.assertIn("--approve-verified-card", conflict_data["error"])
+            self.assertIn("--deny-card", conflict_data["error"])
 
             cases = [
                 ("Carbon 高", "Carbon", False, False),
