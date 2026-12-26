@@ -6,7 +6,7 @@ import Foundation
 
 // MARK: - Constants & JSON Output
 
-let kHelperVersion = "1.2.2"
+let kHelperVersion = "1.3.0"
 let kGeminiBundleID = "com.google.GeminiMacOS"
 
 struct HelperOutput: Codable {
@@ -45,7 +45,9 @@ struct HelperOutput: Codable {
     var confirmation_body: String?
     var confirmation_sha256: String?
     var confirmation_truncated: Bool?
+    var card_category: String?
     var approved_tool: String?
+    var denied_tool: String?
     var last_assistant_text: String?
     var body_text: String?
     var backup_skipped: Bool?
@@ -1392,12 +1394,30 @@ func extractCanvasContent(_ win: AXUIElement, preferCode: Bool) -> (content: Str
     return (extracted, extracted == nil ? nil : actualMode)
 }
 
-// MARK: - Confirmation Card Extraction & Verified Single-Click Approval
+// MARK: - Confirmation Card Extraction, Auto-Expand & Verified Action
+
+struct ConfirmationCardMatch {
+    var category: String
+    var actionLabel: String?
+    var canApprove: Bool
+    var canDeny: Bool
+}
+
+struct ConfirmationCardInspection {
+    var title: String?
+    var body: String?
+    var sha256: String?
+    var truncated: Bool
+    var category: String?
+    var approvedTool: String?
+    var deniedTool: String?
+}
 
 func matchToolConfirmationTitle(_ text: String) -> String? {
     let patterns = [
         #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
-        #"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
+        #"^要允许\s*Gemini\s*运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
+        #"^(?:Do you want to run|Run|Allow\s+Gemini\s+to\s+run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
     ]
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     for pat in patterns {
@@ -1410,26 +1430,245 @@ func matchToolConfirmationTitle(_ text: String) -> String? {
     return nil
 }
 
-func isAllowButton(_ el: AXUIElement) -> Bool {
+/// 统一识别 Gemini.app 全部 7 类确认卡 / Sheet 标题，并判定允许与拒绝操作边界。
+func classifyConfirmationTitle(_ text: String) -> ConfirmationCardMatch? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed.count <= 280 else { return nil }
+    let norm = trimmed.replacingOccurrences(of: "’", with: "'")
+    let low = norm.lowercased()
+
+    // 1. 工具运行卡（find_folders 归类为 folder_access）
+    if let toolName = matchToolConfirmationTitle(trimmed) {
+        let cat = toolName.lowercased() == "find_folders" ? "folder_access" : "tool_execution"
+        return ConfirmationCardMatch(category: cat, actionLabel: toolName, canApprove: true, canDeny: true)
+    }
+
+    // 2. 支付结账 / 账号身份验证 2FA（静默不触碰）
+    let paymentAuthHits = [
+        "结账", "购买授权", "付款确认", "确认支付", "验证你的身份", "身份验证", "双重验证", "二次验证", "共享密码",
+        "google pay", "google wallet", "check out", "checkout", "verify it's you", "verify your identity",
+        "two-factor", "2fa", "sign in to continue", "confirm payment",
+    ]
+    if paymentAuthHits.contains(where: { low.contains($0) }) {
+        return ConfirmationCardMatch(category: "payment_auth", actionLabel: nil, canApprove: false, canDeny: false)
+    }
+
+    // 3. 用户 UI 管理删除 / 移除 / 重置 / 停止确认框（静默不触碰）
+    let uiDialogHits = [
+        "要删除此对话吗", "删除此对话", "删除对话", "移除关联文件夹", "移除文件夹", "重置 mcp", "停止任务", "确认删除", "清空聊天记录",
+        "delete this chat", "delete conversation", "delete this conversation", "remove linked folder",
+        "remove folder", "reset mcp", "stop task", "confirm delete",
+    ]
+    if uiDialogHits.contains(where: { low.contains($0) }) {
+        return ConfirmationCardMatch(category: "user_ui_dialog", actionLabel: nil, canApprove: false, canDeny: false)
+    }
+
+    // 4. 外发 Apple 信息 / 邮件发送确认（仅允许拒绝，禁止自动放行）
+    let outboundHits = [
+        "使用 apple 的“信息”应用发送", "使用 apple 的\"信息\"应用发送", "使用“信息”应用发送",
+        "发送此消息", "发送此邮件", "发送短信", "通过信息发送", "通过邮件发送",
+        "send message via messages", "send this message", "send with apple messages",
+        "send via messages", "send this email", "send email via mail",
+    ]
+    if outboundHits.contains(where: { low.contains($0) }) {
+        return ConfirmationCardMatch(category: "outbound_message", actionLabel: "outbound_message", canApprove: false, canDeny: true)
+    }
+
+    // 5. 精确备份降级确认卡
+    let backupHits = [
+        "无法完成备份", "备份上限", "跳过备份", "在没有备份的情况下继续",
+        "continue without a backup", "unable to complete backup", "backup limit", "cannot complete backup",
+    ]
+    if backupHits.contains(where: { low.contains($0) }) {
+        return ConfirmationCardMatch(category: "backup_fallback", actionLabel: "backup_fallback", canApprove: true, canDeny: true)
+    }
+
+    // 6. 文件夹访问 / 控制 / find_folders
+    let isNetworkOrMcpTitle = [
+        "访问网络", "网络访问", "访问网站", "打开网页", "浏览器", "canvas", "mcp",
+        "access the network", "network access", "internet access", "access the web", "access the internet",
+        "website", "site", "browser", "http://", "https://",
+    ].contains(where: { low.contains($0) })
+    if !isNetworkOrMcpTitle {
+        let folderAccessPrefix = low.contains("要允许 gemini 访问") || low.contains("允许 gemini 访问") ||
+            low.contains("允许访问") || low.contains("allow gemini to access")
+        let folderAccessObject = low.contains("文件") || low.contains("目录") ||
+            low.contains("files") || low.contains("folder") || low.contains("directory") ||
+            trimmed.contains("“") || trimmed.contains("\"")
+        let folderHits = [
+            "查看和控制", "授予文件夹访问", "文件夹访问权限", "访问此文件夹", "find_folders",
+            "allow gemini to access files", "allow gemini to access folder", "allow gemini to access directory",
+            "allow access to folder", "allow access to files", "view and control", "grant folder access",
+        ]
+        if (folderAccessPrefix && folderAccessObject) || folderHits.contains(where: { low.contains($0) }) {
+            return ConfirmationCardMatch(category: "folder_access", actionLabel: "folder_access", canApprove: true, canDeny: true)
+        }
+    }
+
+    // 7a. 网络 / 内置浏览器 / Canvas 代码预览
+    let networkBrowserHits = [
+        "访问网络", "网络访问", "连接到网络", "联网权限", "访问网站", "打开网页", "内置浏览器", "浏览器访问", "访问此站点",
+        "canvas 代码预览", "运行 canvas", "canvas 预览", "允许 canvas",
+        "access the network", "network access", "internet access", "allow gemini to access the web",
+        "allow gemini to access the internet", "open website", "visit website", "browser access",
+        "allow site access", "canvas code preview", "run canvas", "canvas preview",
+    ]
+    if networkBrowserHits.contains(where: { low.contains($0) }) {
+        return ConfirmationCardMatch(category: "network_browser", actionLabel: "network_browser", canApprove: true, canDeny: true)
+    }
+
+    // 7b. 本地 MCP 启动 / Computer Use 桌面控制
+    let mcpComputerUseHits = [
+        "启动 mcp", "运行 mcp", "连接 mcp", "本地 mcp", "mcp 服务器", "mcp 工具",
+        "控制电脑", "桌面控制", "控制此应用", "允许控制", "computer use",
+        "start mcp", "run mcp", "connect to mcp", "mcp server", "local mcp",
+        "control your computer", "control this app", "desktop control",
+    ]
+    if mcpComputerUseHits.contains(where: { low.contains($0) }) {
+        return ConfirmationCardMatch(category: "mcp_computer_use", actionLabel: "mcp_computer_use", canApprove: true, canDeny: true)
+    }
+
+    return nil
+}
+
+func normalizedButtonLabels(_ el: AXUIElement) -> (id: String, labels: [String]) {
+    let id = axString(el, "AXIdentifier")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .replacingOccurrences(of: "’", with: "'")
+    let t = axString(el, kAXTitleAttribute)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .replacingOccurrences(of: "’", with: "'")
+    let d = axString(el, kAXDescriptionAttribute)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .replacingOccurrences(of: "’", with: "'")
+    return (id, [t, d].filter { !$0.isEmpty })
+}
+
+func isAlwaysAllowButton(_ el: AXUIElement) -> Bool {
     guard axString(el, kAXRoleAttribute) == "AXButton",
           axBool(el, kAXEnabledAttribute) == true else { return false }
-    let id = axString(el, "AXIdentifier")
-    if id == "tab_stop_允许" || id == "tab_stop_Allow" { return true }
-    let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-    let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-    return t == "允许" || t == "Allow" || d == "允许" || d == "Allow"
+    let (id, labels) = normalizedButtonLabels(el)
+    let idLow = id.lowercased()
+    if idLow == "tab_stop_始终允许" || idLow == "tab_stop_always allow" || idLow == "tab_stop_always_allow" {
+        return true
+    }
+    return labels.contains { lbl in
+        let low = lbl.lowercased()
+        return lbl == "始终允许" || low == "always allow" || lbl.hasPrefix("始终允许") || low.hasPrefix("always allow")
+    }
+}
+
+func isAllowOnceButton(_ el: AXUIElement) -> Bool {
+    guard axString(el, kAXRoleAttribute) == "AXButton",
+          axBool(el, kAXEnabledAttribute) == true else { return false }
+    if isAlwaysAllowButton(el) { return false }
+    let (id, labels) = normalizedButtonLabels(el)
+    let idLow = id.lowercased()
+    let allowIds: Set<String> = [
+        "tab_stop_允许",
+        "tab_stop_允许一次",
+        "tab_stop_allow",
+        "tab_stop_allow once",
+        "tab_stop_allow_once",
+        "tab_stop_继续",
+        "tab_stop_continue",
+    ]
+    if allowIds.contains(idLow) { return true }
+    let exactSet: Set<String> = ["允许", "允许一次", "allow", "allow once", "继续", "continue"]
+    return labels.contains { exactSet.contains($0.lowercased()) }
+}
+
+func isDenyButton(_ el: AXUIElement) -> Bool {
+    guard axString(el, kAXRoleAttribute) == "AXButton",
+          axBool(el, kAXEnabledAttribute) == true else { return false }
+    let (id, labels) = normalizedButtonLabels(el)
+    let idLow = id.lowercased()
+    let denyIds: Set<String> = [
+        "tab_stop_拒绝",
+        "tab_stop_不允许",
+        "tab_stop_deny",
+        "tab_stop_don't allow",
+        "tab_stop_dont allow",
+        "tab_stop_dont_allow",
+    ]
+    if denyIds.contains(idLow) { return true }
+    let exactSet: Set<String> = ["拒绝", "不允许", "deny", "don't allow", "dont allow"]
+    return labels.contains { exactSet.contains($0.lowercased()) }
+}
+
+func isShowDetailsButton(_ el: AXUIElement) -> Bool {
+    let role = axString(el, kAXRoleAttribute)
+    guard (role == "AXButton" || role == "AXDisclosureTriangle"),
+          axBool(el, kAXEnabledAttribute) == true else { return false }
+    let (id, labels) = normalizedButtonLabels(el)
+    let val = axString(el, kAXValueAttribute)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .replacingOccurrences(of: "’", with: "'")
+    let allLabels = labels + (val.isEmpty ? [] : [val])
+    // 已展开态（隐藏详情/收起/Hide details/Show less）严禁重复点击折叠
+    for lbl in allLabels {
+        let low = lbl.lowercased()
+        if low.contains("隐藏") || low.contains("收起") || low.contains("hide") || low.contains("less") || low.contains("collapse") {
+            return false
+        }
+    }
+    if id.uppercased() == "REMY_CONFIRMATION_CARD_SHOW_DETAILS" {
+        return true
+    }
+    let prefixes = [
+        "显示详情", "展开", "展开详情", "查看详情",
+        "show details", "see more", "show more", "expand",
+    ]
+    return allLabels.contains { lbl in
+        let low = lbl.lowercased()
+        return prefixes.contains(where: { low == $0 || low.hasPrefix($0) })
+    }
+}
+
+func isPersistentUiChromeButton(_ el: AXUIElement) -> Bool {
+    let (id, labels) = normalizedButtonLabels(el)
+    let idLow = id.lowercased()
+    let persistentIds: Set<String> = [
+        "send_button",
+        "stop_button",
+        "mic_button",
+        "stc_button",
+        "tempchat_button",
+        "tab_stop_model_selector",
+        "copy-button",
+        "sidebar_toggle",
+        "canvas-close-button",
+    ]
+    if persistentIds.contains(idLow) { return true }
+    let persistentPrefixes = [
+        "chat-input-mode-",
+        "sidebar.",
+        "thumb-up-",
+        "thumb-down-",
+        "zero_state_",
+    ]
+    if persistentPrefixes.contains(where: { idLow.hasPrefix($0) }) { return true }
+    let chromeLabelHits = ["移除工具", "移除此选择", "remove tool", "remove selection", "remove this selection"]
+    return labels.contains { lbl in
+        let low = lbl.lowercased()
+        return chromeLabelHits.contains(where: { low.contains($0) })
+    }
 }
 
 func isCardActionButton(_ el: AXUIElement) -> Bool {
-    if isAllowButton(el) { return true }
+    if isPersistentUiChromeButton(el) { return false }
+    if isAllowOnceButton(el) || isAlwaysAllowButton(el) || isDenyButton(el) { return true }
     guard axString(el, kAXRoleAttribute) == "AXButton",
           axBool(el, kAXEnabledAttribute) == true else { return false }
-    let t = axString(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let d = axString(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let labels = [t, d]
-    let keywords = ["拒绝", "deny", "取消", "cancel", "继续", "continue", "结账", "check out", "登录", "sign in", "验证", "verify", "购买", "pay"]
+    let (_, labels) = normalizedButtonLabels(el)
+    let keywords = [
+        "拒绝", "不允许", "deny", "don't allow", "取消", "cancel", "继续", "continue",
+        "结账", "check out", "登录", "sign in", "验证", "verify", "购买", "pay",
+        "发送", "send", "删除", "delete", "移除", "remove", "重置", "reset", "停止", "stop",
+    ]
     return labels.contains { lbl in
-        !lbl.isEmpty && keywords.contains(where: { lbl == $0 || lbl.contains($0) })
+        let low = lbl.lowercased()
+        return !low.isEmpty && keywords.contains(where: { low == $0 || low.contains($0) })
     }
 }
 
@@ -1437,66 +1676,187 @@ func inspectConfirmationCard(
     _ win: AXUIElement,
     approveIfVerified: Bool,
     expectedCardSha256: String? = nil,
-    sidebarNeedsAttention: Bool = false
-) -> (title: String?, body: String?, sha256: String?, truncated: Bool, approvedTool: String?) {
+    sidebarNeedsAttention: Bool = false,
+    preferAlwaysAllow: Bool = false,
+    denyIfVerified: Bool = false
+) -> ConfirmationCardInspection {
     let content = findContentContainer(win)
-    var titleEls: [AXUIElement] = []
-    axFindAll(content, maxDepth: 18, pred: { el in
-        let role = axString(el, kAXRoleAttribute)
-        guard role == "AXStaticText" || role == "AXHeading" else { return false }
-        let candidates = [axString(el, kAXValueAttribute), axString(el, kAXTitleAttribute), axString(el, kAXDescriptionAttribute)]
-        return candidates.contains { txt in
-            matchToolConfirmationTitle(txt) != nil ||
-                txt.contains("结账") || txt.lowercased().contains("check out") ||
-                txt.contains("验证你的身份") || txt.lowercased().contains("verify it's you")
-        }
-    }, out: &titleEls)
 
-    guard !titleEls.isEmpty else {
-        return (nil, nil, nil, false, nil)
+    // 优先收集挂接在窗口上的活跃 AXSheet / AXDialog，再收集主内容区内联确认卡
+    var sheetRoots: [AXUIElement] = []
+    if let sheetsAttr = axAttr(win, "AXSheets") as? [AXUIElement] {
+        for s in sheetsAttr where !sheetRoots.contains(where: { CFEqual($0, s) }) {
+            sheetRoots.append(s)
+        }
+    }
+    var foundSheets: [AXUIElement] = []
+    axFindAll(win, maxDepth: 6, pred: { el in
+        let r = axString(el, kAXRoleAttribute)
+        let s = axString(el, kAXSubroleAttribute)
+        return r == "AXSheet" || s == "AXDialog" || s == "AXSystemDialog"
+    }, out: &foundSheets)
+    for s in foundSheets where !sheetRoots.contains(where: { CFEqual($0, s) }) {
+        sheetRoots.append(s)
     }
 
-    let uiLabelNoise: Set<String> = ["允许", "Allow", "拒绝", "Deny", "取消", "Cancel", "始终允许", "Always Allow"]
-    // 倒序查找最新一张存在活跃交互按钮的真实确认卡，忽略纯对话正文或历史已消亡卡片残留
-    for titleEl in titleEls.reversed() {
-        let rawTitle = [axString(titleEl, kAXValueAttribute), axString(titleEl, kAXTitleAttribute), axString(titleEl, kAXDescriptionAttribute)]
-            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
-        let matchedTool = matchToolConfirmationTitle(rawTitle)
+    func collectTitleCandidates(in root: AXUIElement, maxDepth: Int) -> [AXUIElement] {
+        var found: [AXUIElement] = []
+        axFindAll(root, maxDepth: maxDepth, pred: { el in
+            let role = axString(el, kAXRoleAttribute)
+            guard role == "AXStaticText" || role == "AXHeading" else { return false }
+            let candidates = [
+                axString(el, kAXValueAttribute),
+                axString(el, kAXTitleAttribute),
+                axString(el, kAXDescriptionAttribute),
+            ]
+            return candidates.contains { classifyConfirmationTitle($0) != nil }
+        }, out: &found)
+        return found
+    }
+
+    var candidates: [(titleEl: AXUIElement, scopeSheet: AXUIElement?)] = []
+    for sheet in sheetRoots.reversed() {
+        for el in collectTitleCandidates(in: sheet, maxDepth: 12).reversed() {
+            candidates.append((el, sheet))
+        }
+    }
+    for el in collectTitleCandidates(in: content, maxDepth: 18).reversed() {
+        if !candidates.contains(where: { CFEqual($0.titleEl, el) }) {
+            candidates.append((el, nil))
+        }
+    }
+
+    guard !candidates.isEmpty else {
+        return ConfirmationCardInspection(title: nil, body: nil, sha256: nil, truncated: false, category: nil, approvedTool: nil, deniedTool: nil)
+    }
+
+    let uiLabelNoise: Set<String> = [
+        "允许", "允许一次", "Allow", "Allow once", "Allow Once",
+        "拒绝", "不允许", "Deny", "Don't allow", "Don’t allow", "Don't Allow", "Don’t Allow",
+        "取消", "Cancel",
+        "始终允许", "Always Allow", "Always allow",
+        "继续", "Continue",
+        "显示详情", "隐藏详情", "展开", "收起",
+        "Show details", "Show Details", "Hide details", "Hide Details",
+        "See more", "See More", "Show less", "Show Less",
+    ]
+
+    // 倒序查找最新一张存在活跃交互按钮的真实确认卡 / Sheet，忽略纯对话正文或历史已消亡卡片残留
+    for cand in candidates {
+        let titleEl = cand.titleEl
+        let scopeSheet = cand.scopeSheet
+        let rawTitle = [
+            axString(titleEl, kAXValueAttribute),
+            axString(titleEl, kAXTitleAttribute),
+            axString(titleEl, kAXDescriptionAttribute),
+        ].first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+        guard let match = classifyConfirmationTitle(rawTitle) else { continue }
 
         var cardContainer = axParent(titleEl)
-        var cardBodyTexts: [String] = []
-        var allowBtn: AXUIElement? = nil
+        var resolvedContainer: AXUIElement? = nil
+        var allowOnceBtn: AXUIElement? = nil
+        var alwaysAllowBtn: AXUIElement? = nil
+        var denyBtn: AXUIElement? = nil
         var hasActionBtn = false
 
-        for _ in 0..<4 {
-            guard let container = cardContainer, !CFEqual(container, win) else { break }
-            var texts: [String] = []
-            collectContentTexts(container, maxDepth: 5, skipEl: titleEl, out: &texts)
-            let filtered = texts.filter { t in
-                t != rawTitle && !uiLabelNoise.contains(t)
-            }
-            if !filtered.isEmpty { cardBodyTexts = filtered }
+        for _ in 0..<6 {
+            guard let container = cardContainer,
+                  !CFEqual(container, win),
+                  !CFEqual(container, content) else { break }
 
-            var allowBtns: [AXUIElement] = []
-            axFindAll(container, maxDepth: 4, pred: isAllowButton, out: &allowBtns)
-            if allowBtns.count == 1 {
-                allowBtn = allowBtns[0]
+            // 非 Sheet 场景下禁止爬升至整页对话滚动区或包含输入框的祖先容器，防止捕获常驻按钮或污染正文
+            if scopeSheet == nil {
+                if axString(container, kAXRoleAttribute) == "AXScrollArea" ||
+                    axFind(container, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXTextArea" }) != nil {
+                    break
+                }
+            }
+
+            var allowOnceBtns: [AXUIElement] = []
+            var alwaysAllowBtns: [AXUIElement] = []
+            var denyBtns: [AXUIElement] = []
+            axFindAll(container, maxDepth: 5, pred: isAllowOnceButton, out: &allowOnceBtns)
+            axFindAll(container, maxDepth: 5, pred: isAlwaysAllowButton, out: &alwaysAllowBtns)
+            axFindAll(container, maxDepth: 5, pred: isDenyButton, out: &denyBtns)
+
+            // 超过单个卡片的同类按钮数，说明已爬升至多卡祖先容器，立即停止
+            if allowOnceBtns.count > 1 || alwaysAllowBtns.count > 1 || denyBtns.count > 1 {
+                break
+            }
+
+            if !allowOnceBtns.isEmpty || !alwaysAllowBtns.isEmpty || !denyBtns.isEmpty {
+                resolvedContainer = container
+                allowOnceBtn = allowOnceBtns.first
+                alwaysAllowBtn = alwaysAllowBtns.first
+                denyBtn = denyBtns.first
                 hasActionBtn = true
                 break
             }
+
             var actionBtns: [AXUIElement] = []
-            axFindAll(container, maxDepth: 4, pred: isCardActionButton, out: &actionBtns)
+            axFindAll(container, maxDepth: 5, pred: isCardActionButton, out: &actionBtns)
             if !actionBtns.isEmpty {
+                resolvedContainer = container
                 hasActionBtn = true
+                break
+            } else if let sheet = scopeSheet, CFEqual(container, sheet) {
+                resolvedContainer = container
+            }
+
+            if let sheet = scopeSheet, CFEqual(container, sheet) {
+                break
             }
             cardContainer = axParent(container)
         }
 
-        // 工具确认卡必须具备启用态「允许」按钮；支付/登录高风险卡须伴随侧边栏需注意态或同容器启用态操作按钮
-        if matchedTool != nil {
-            guard allowBtn != nil else { continue }
+        // 严格校验活跃卡片态，防止误命中历史已完成卡片或纯文本回复
+        if match.canApprove {
+            guard allowOnceBtn != nil || alwaysAllowBtn != nil || denyBtn != nil else { continue }
+        } else if match.canDeny {
+            guard denyBtn != nil || hasActionBtn || scopeSheet != nil else { continue }
         } else {
-            guard sidebarNeedsAttention || hasActionBtn else { continue }
+            guard scopeSheet != nil || hasActionBtn || sidebarNeedsAttention else { continue }
+        }
+
+        guard let cardBox = resolvedContainer ?? scopeSheet ?? axParent(titleEl),
+              !CFEqual(cardBox, win),
+              !CFEqual(cardBox, content) else { continue }
+
+        // 仅对允许自动交互的卡片自动展开折叠详情；payment_auth / user_ui_dialog 严格遵循“静默不触碰”不变量
+        if match.canApprove || match.canDeny {
+            var showDetailBtns: [AXUIElement] = []
+            axFindAll(cardBox, maxDepth: 6, pred: isShowDetailsButton, out: &showDetailBtns)
+            if let expandBtn = showDetailBtns.first {
+                var beforeTexts: [String] = []
+                collectContentTexts(cardBox, maxDepth: 6, skipEl: titleEl, out: &beforeTexts)
+                if axPress(expandBtn) == .success {
+                    _ = waitUntil(timeoutSec: 0.6, intervalMs: 60) {
+                        var remBtns: [AXUIElement] = []
+                        axFindAll(cardBox, maxDepth: 6, pred: isShowDetailsButton, out: &remBtns)
+                        if remBtns.isEmpty { return true }
+                        var nowTexts: [String] = []
+                        collectContentTexts(cardBox, maxDepth: 6, skipEl: titleEl, out: &nowTexts)
+                        return nowTexts.count > beforeTexts.count
+                    }
+                    usleep(100_000)
+                    // 展开后重采按钮引用，避免视图重排导致旧 AX 元素失效
+                    var refreshedOnce: [AXUIElement] = []
+                    var refreshedAlways: [AXUIElement] = []
+                    var refreshedDeny: [AXUIElement] = []
+                    axFindAll(cardBox, maxDepth: 6, pred: isAllowOnceButton, out: &refreshedOnce)
+                    axFindAll(cardBox, maxDepth: 6, pred: isAlwaysAllowButton, out: &refreshedAlways)
+                    axFindAll(cardBox, maxDepth: 6, pred: isDenyButton, out: &refreshedDeny)
+                    if refreshedOnce.count <= 1 { allowOnceBtn = refreshedOnce.first ?? allowOnceBtn }
+                    if refreshedAlways.count <= 1 { alwaysAllowBtn = refreshedAlways.first ?? alwaysAllowBtn }
+                    if refreshedDeny.count <= 1 { denyBtn = refreshedDeny.first ?? denyBtn }
+                }
+            }
+        }
+
+        var texts: [String] = []
+        collectContentTexts(cardBox, maxDepth: 6, skipEl: titleEl, out: &texts)
+        let cardBodyTexts = texts.filter { t in
+            t != rawTitle && !uiLabelNoise.contains(t)
         }
 
         let fullBody = cardBodyTexts.joined(separator: "\n")
@@ -1506,20 +1866,34 @@ func inspectConfirmationCard(
         let cardSha = sha256Hex("\(rawTitle.trimmingCharacters(in: .whitespacesAndNewlines))\n---\n\(bodyJoined.trimmingCharacters(in: .whitespacesAndNewlines))")
 
         var approved: String? = nil
-        if approveIfVerified,
-           !isTruncated,
-           let expected = expectedCardSha256, !expected.isEmpty,
-           expected.lowercased() == cardSha.lowercased(),
-           let btn = allowBtn,
-           let toolName = matchedTool {
-            if axPress(btn) == .success {
-                approved = toolName
+        var denied: String? = nil
+        if let expected = expectedCardSha256,
+           !expected.isEmpty,
+           expected.lowercased() == cardSha.lowercased() {
+            if denyIfVerified, match.canDeny, let btn = denyBtn {
+                if axPress(btn) == .success {
+                    denied = match.actionLabel ?? match.category
+                }
+            } else if approveIfVerified, match.canApprove, !isTruncated {
+                // 未传 --prefer-always-allow 时严禁回退点击“始终允许”
+                let targetBtn: AXUIElement? = preferAlwaysAllow ? (alwaysAllowBtn ?? allowOnceBtn) : allowOnceBtn
+                if let btn = targetBtn, axPress(btn) == .success {
+                    approved = match.actionLabel ?? match.category
+                }
             }
         }
-        return (rawTitle, bodyJoined, cardSha, isTruncated, approved)
+        return ConfirmationCardInspection(
+            title: rawTitle,
+            body: bodyJoined,
+            sha256: cardSha,
+            truncated: isTruncated,
+            category: match.category,
+            approvedTool: approved,
+            deniedTool: denied
+        )
     }
 
-    return (nil, nil, nil, false, nil)
+    return ConfirmationCardInspection(title: nil, body: nil, sha256: nil, truncated: false, category: nil, approvedTool: nil, deniedTool: nil)
 }
 
 // MARK: - Sidebar Conversation Lookup
@@ -1699,7 +2073,7 @@ if cmd == "--version" || cmd == "-v" {
 }
 
 if cmd == "--help" || cmd == "-h" {
-    emitAndExit(HelperOutput(ok: true, code: 0, version: kHelperVersion, message: "用法: gemini-ax-subagent <check|ensure-worker-window|run-temp-chat [--standard-chat] [--delete-chat]|run-deep-research|run-canvas|prepare-task-pool|dispatch-task-slot|poll-task-slot|test-model-match|--version|--help>"))
+    emitAndExit(HelperOutput(ok: true, code: 0, version: kHelperVersion, message: "用法: gemini-ax-subagent <check|ensure-worker-window|run-temp-chat [--standard-chat] [--delete-chat]|run-deep-research|run-canvas|prepare-task-pool|dispatch-task-slot|poll-task-slot [--approve-verified-card] [--prefer-always-allow] [--deny-card] [--expected-card-sha256 <sha>]|test-model-match|--version|--help>"))
 }
 
 // 零 GUI 依赖纯算法自测入口（供本地与 GitHub Actions macOS CI 校验精确模型匹配算法）
@@ -1709,6 +2083,16 @@ if cmd == "test-model-match" {
     let isTask = hasFlag("--task-mode")
     let matched = modelMatchesTarget(actual, target: target, isTaskMode: isTask)
     emitAndExit(HelperOutput(ok: true, code: 0, version: kHelperVersion, model_actual: actual, model_matched: matched))
+}
+
+// poll-task-slot 前置 CLI 参数合法性校验（零 GUI 依赖）
+if cmd == "poll-task-slot" {
+    if (argValue("--conv-id") ?? "").isEmpty {
+        emitAndExit(HelperOutput(ok: false, code: 2, error: "poll-task-slot 需要 --conv-id"))
+    }
+    if hasFlag("--approve-verified-card") && hasFlag("--deny-card") {
+        emitAndExit(HelperOutput(ok: false, code: 2, error: "poll-task-slot 不能同时指定 --approve-verified-card 与 --deny-card"))
+    }
 }
 
 if cmd == "check" {
@@ -2629,7 +3013,11 @@ if cmd == "dispatch-task-slot" {
                 conv_id: convId,
                 in_progress: false,
                 needs_attention: true,
-                confirmation_title: cardTitle
+                confirmation_title: cardTitle,
+                confirmation_body: card.body,
+                confirmation_sha256: card.sha256,
+                confirmation_truncated: card.truncated ? true : nil,
+                card_category: card.category
             ))
         }
         let failedTurn = inspectFailedTurnError(win, dismissIfPresent: true)
@@ -2730,6 +3118,11 @@ if cmd == "poll-task-slot" {
         emitAndExit(HelperOutput(ok: false, code: 2, error: "poll-task-slot 需要 --conv-id"))
     }
     let approveVerified = hasFlag("--approve-verified-card")
+    let preferAlwaysAllow = hasFlag("--prefer-always-allow")
+    let denyCard = hasFlag("--deny-card")
+    if approveVerified && denyCard {
+        emitAndExit(HelperOutput(ok: false, code: 2, error: "poll-task-slot 不能同时指定 --approve-verified-card 与 --deny-card"))
+    }
     let expectedCardSha = argValue("--expected-card-sha256")
     let uiLockFd = acquireUiDispatchLock()
     func unlockAndEmit(_ out: HelperOutput) -> Never {
@@ -2750,26 +3143,32 @@ if cmd == "poll-task-slot" {
     var cardBody: String? = nil
     var cardSha: String? = nil
     var cardTruncated: Bool? = nil
+    var cardCategory: String? = nil
     var approvedTool: String? = nil
+    var deniedTool: String? = nil
     var lastText: String? = nil
     var bodyJoined = ""
     var tailBannerNodes: [String] = []
     var failedTurnErr: String? = nil
 
-    if flags.needsAttention || approveVerified || !flags.inProgress {
+    if flags.needsAttention || approveVerified || denyCard || !flags.inProgress {
         _ = axPress(slot.el)
         usleep(350_000)
         let card = inspectConfirmationCard(
             win,
             approveIfVerified: approveVerified,
             expectedCardSha256: expectedCardSha,
-            sidebarNeedsAttention: flags.needsAttention
+            sidebarNeedsAttention: flags.needsAttention,
+            preferAlwaysAllow: preferAlwaysAllow,
+            denyIfVerified: denyCard
         )
         cardTitle = card.title
         cardBody = card.body
         cardSha = card.sha256
         cardTruncated = card.truncated ? true : nil
+        cardCategory = card.category
         approvedTool = card.approvedTool
+        deniedTool = card.deniedTool
 
         if cardTitle == nil {
             let ft = inspectFailedTurnError(win, dismissIfPresent: false)
@@ -2803,6 +3202,7 @@ if cmd == "poll-task-slot" {
             body_text: bodyJoined
         ))
     }
+    let cardHandled = (approvedTool != nil || deniedTool != nil)
     unlockAndEmit(HelperOutput(
         ok: true,
         code: 0,
@@ -2811,12 +3211,14 @@ if cmd == "poll-task-slot" {
         conv_id: convId,
         conv_found: true,
         in_progress: flags.inProgress || hasStop,
-        needs_attention: flags.needsAttention || (cardTitle != nil && approvedTool == nil),
+        needs_attention: cardHandled ? false : (flags.needsAttention || cardTitle != nil),
         confirmation_title: cardTitle,
         confirmation_body: cardBody,
         confirmation_sha256: cardSha,
         confirmation_truncated: cardTruncated,
+        card_category: cardCategory,
         approved_tool: approvedTool,
+        denied_tool: deniedTool,
         last_assistant_text: lastText,
         body_text: bodyJoined
     ))

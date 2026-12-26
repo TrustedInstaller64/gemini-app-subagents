@@ -158,20 +158,64 @@ class TestModelRouter(unittest.TestCase):
             cp_ver = subprocess.run([str(bin_path), "--version"], text=True, capture_output=True, check=True)
             ver_data = json.loads(cp_ver.stdout)
             self.assertTrue(ver_data["ok"])
-            self.assertEqual(ver_data["version"], "1.2.2")
+            self.assertEqual(ver_data["version"], "1.3.0")
+
+            # 同步校验包版本、plugin.json 与 MCP Server 版本一致为 1.3.0
+            from lib import __version__ as pkg_version
+
+            self.assertEqual(pkg_version, "1.3.0")
+            plugin_meta = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
+            self.assertEqual(plugin_meta["version"], "1.3.0")
+            mcp_src = (PLUGIN_ROOT / "bin" / "gemini-subagent-mcp").read_text(encoding="utf-8")
+            self.assertIn('"version": "1.3.0"', mcp_src)
 
             cp_help = subprocess.run([str(bin_path), "--help"], text=True, capture_output=True, check=True)
             help_data = json.loads(cp_help.stdout)
             self.assertTrue(help_data["ok"])
-            for subcmd in (
+            self.assertEqual(help_data["version"], "1.3.0")
+            for token in (
+                "check",
+                "ensure-worker-window",
                 "run-temp-chat",
+                "--standard-chat",
+                "--delete-chat",
                 "run-deep-research",
                 "run-canvas",
+                "prepare-task-pool",
                 "dispatch-task-slot",
                 "poll-task-slot",
+                "--approve-verified-card",
+                "--prefer-always-allow",
+                "--deny-card",
+                "--expected-card-sha256",
                 "test-model-match",
             ):
-                self.assertIn(subcmd, help_data["message"])
+                self.assertIn(token, help_data["message"])
+
+            # 校验 poll-task-slot 前置 CLI 参数约束（零 GUI 依赖）
+            cp_missing = subprocess.run([str(bin_path), "poll-task-slot"], text=True, capture_output=True)
+            self.assertEqual(cp_missing.returncode, 2)
+            missing_data = json.loads(cp_missing.stdout)
+            self.assertFalse(missing_data["ok"])
+            self.assertIn("--conv-id", missing_data["error"])
+
+            cp_conflict = subprocess.run(
+                [
+                    str(bin_path),
+                    "poll-task-slot",
+                    "--conv-id",
+                    "sidebar.conversation.demo",
+                    "--approve-verified-card",
+                    "--deny-card",
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(cp_conflict.returncode, 2)
+            conflict_data = json.loads(cp_conflict.stdout)
+            self.assertFalse(conflict_data["ok"])
+            self.assertIn("--approve-verified-card", conflict_data["error"])
+            self.assertIn("--deny-card", conflict_data["error"])
 
             cases = [
                 ("Carbon 高", "Carbon", False, False),

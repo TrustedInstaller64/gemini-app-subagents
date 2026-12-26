@@ -41,9 +41,11 @@ jobs:
             -framework ApplicationServices \
             src/ax_subagent_helper.swift \
             -o /tmp/gemini-ax-subagent-ci
-          /tmp/gemini-ax-subagent-ci --version | grep -q '"version":"1.2.0"'
+          /tmp/gemini-ax-subagent-ci --version | grep -q '"version":"1.3.0"'
           /tmp/gemini-ax-subagent-ci --help | grep -q 'run-deep-research'
           /tmp/gemini-ax-subagent-ci --help | grep -q 'run-canvas'
+          /tmp/gemini-ax-subagent-ci --help | grep -q -- '--prefer-always-allow'
+          /tmp/gemini-ax-subagent-ci --help | grep -q -- '--deny-card'
           /tmp/gemini-ax-subagent-ci test-model-match --actual "Carbon 高" --target "Carbon" | grep -q '"model_matched":false'
           /tmp/gemini-ax-subagent-ci test-model-match --actual "Carbon 高" --target "Carbon High" | grep -q '"model_matched":true'
           /tmp/gemini-ax-subagent-ci test-model-match --actual "Carbon 高" --target "Carbon" --task-mode | grep -q '"model_matched":true'

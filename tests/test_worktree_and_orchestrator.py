@@ -768,6 +768,47 @@ class TestWorktreeAndOrchestrator(unittest.TestCase):
                 ["prepare-task-pool", "--dir", "/tmp/ws", "--count", "4", "--model", "Carbon,Neon"],
             )
 
+            r_poll_always = backend.poll_task_slot(
+                "sidebar.conversation.slot-0",
+                approve_verified_card=True,
+                expected_card_sha256="abc123",
+                prefer_always_allow=True,
+            )
+            self.assertEqual(
+                r_poll_always["argv"],
+                [
+                    "poll-task-slot",
+                    "--conv-id",
+                    "sidebar.conversation.slot-0",
+                    "--approve-verified-card",
+                    "--prefer-always-allow",
+                    "--expected-card-sha256",
+                    "abc123",
+                ],
+            )
+            r_poll_deny = backend.poll_task_slot(
+                "sidebar.conversation.slot-0",
+                deny_card=True,
+                expected_card_sha256="def456",
+            )
+            self.assertEqual(
+                r_poll_deny["argv"],
+                [
+                    "poll-task-slot",
+                    "--conv-id",
+                    "sidebar.conversation.slot-0",
+                    "--deny-card",
+                    "--expected-card-sha256",
+                    "def456",
+                ],
+            )
+            with self.assertRaises(ValueError):
+                backend.poll_task_slot(
+                    "sidebar.conversation.slot-0",
+                    approve_verified_card=True,
+                    deny_card=True,
+                )
+
             # 跨插件共享状态协议兼容性验证：task_pool.json / slot_leases.json / safety_gate
             mount_dir = Path(tmp) / "shared_mount"
             mount_dir.mkdir(parents=True, exist_ok=True)
